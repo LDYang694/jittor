@@ -273,18 +273,51 @@ def reshape(input, shape=_MISSING_SHAPE, **kwargs):
     return input.reshape(shape)
 
 
-def _check_infer_shape(self, flat_shape):
+_INTEGRAL_SHAPE_DTYPES = frozenset((
+    "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64",
+))
+
+
+def _check_infer_shape(self, flat_shape, *, allow_copy=True, raw_shape=None, raw_kw=None):
     if not flat_shape:
         return
     neg1 = 0
     known = 1
+    dims = []
     for dim in flat_shape:
         if type(dim) is int:
             v = dim
+        elif isinstance(dim, np.integer):
+            v = int(dim)
         elif isinstance(dim, jt.Var):
+            if getattr(dim, "_is_meta", False):
+                raise RuntimeError("Tensor.item() cannot be called on meta tensors")
+            if any(int(s) < 0 for s in dim.uncertain_shape):
+                return
+            if int(dim.numel()) != 1:
+                if allow_copy:
+                    raise TypeError(
+                        "reshape(): argument 'shape' (position 1) must be tuple of ints, not Tensor"
+                    )
+                raise _view_invalid_combo(
+                    raw_shape if raw_shape is not None else flat_shape, raw_kw or {}
+                )
+            dt = _jittor_dtype_name(dim.dtype)
+            if dt == "bool":
+                raise RuntimeError("Expected scalar.isIntegral(false) to be true, but got false.")
+            if dt not in _INTEGRAL_SHAPE_DTYPES:
+                if allow_copy:
+                    raise TypeError(
+                        "reshape(): argument 'shape' (position 1) must be tuple of ints, not Tensor"
+                    )
+                raise _view_invalid_combo(
+                    raw_shape if raw_shape is not None else flat_shape, raw_kw or {}
+                )
             v = int(dim.item())
         else:
             return
+        dims.append(v)
         if v == -1:
             neg1 += 1
         elif v >= 0:
@@ -293,7 +326,7 @@ def _check_infer_shape(self, flat_shape):
         raise RuntimeError("only one dimension can be inferred")
     if neg1 == 1 and known == 0 and self.numel() == 0:
         raise RuntimeError(
-            f"cannot reshape tensor of 0 elements into shape {list(flat_shape)} "
+            f"cannot reshape tensor of 0 elements into shape {dims} "
             "because the unspecified dimension size -1 can be any value and is ambiguous"
         )
 
@@ -301,7 +334,7 @@ def _check_infer_shape(self, flat_shape):
 def _torch_reshape(self, *shape, **_kw):
     flat_shape = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
     if not _kw and flat_shape:
-        _check_infer_shape(self, flat_shape)
+        _check_infer_shape(self, flat_shape, allow_copy=True, raw_shape=shape, raw_kw=_kw)
     if not _kw:
         d = getattr(self, "__dict__", None)
         if not d or "_torch_wrapper_meta" not in d:
@@ -319,7 +352,7 @@ def _torch_view(self, *shape, **_kw):
     if not _kw:
         flat_shape = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
         if flat_shape and not (len(flat_shape) == 1 and isinstance(flat_shape[0], dtype)):
-            _check_infer_shape(self, flat_shape)
+            _check_infer_shape(self, flat_shape, allow_copy=False, raw_shape=shape, raw_kw=_kw)
         d = getattr(self, "__dict__", None)
         if not d or "_torch_wrapper_meta" not in d:
             if _FAST_VIEW is not None:
@@ -440,7 +473,7 @@ def _reshape_or_view(self, shape, _kw, *, allow_copy):
                     "reshape(): argument 'shape' (position 1) must be tuple of ints, not torch.dtype"
                 )
         flat_shape = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
-        _check_infer_shape(self, flat_shape)
+        _check_infer_shape(self, flat_shape, allow_copy=True, raw_shape=shape, raw_kw=_kw)
     else:
         if _kw:
             if not shape and len(_kw) == 1 and "dtype" in _kw:
@@ -460,7 +493,7 @@ def _reshape_or_view(self, shape, _kw, *, allow_copy):
         elif len(shape) == 1 and isinstance(shape[0], dtype):
             return _bitcast(self, shape[0])
         flat_shape = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
-        _check_infer_shape(self, flat_shape)
+        _check_infer_shape(self, flat_shape, allow_copy=False, raw_shape=shape, raw_kw=_kw)
     if len(shape) == 1 and isinstance(shape[0], tuple) and type(shape[0]) is not tuple:
         shape = (tuple(int(s) for s in shape[0]),)
     if shape and not self._storage_is_contiguous():

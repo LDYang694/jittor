@@ -179,6 +179,16 @@ class TestArgwhereContracts(JittorTestCase):
             (1, 0),
         )
 
+        # Native jt.nonzero called on torch.Tensor complex inputs under JITTOR_TORCH_SHIM=1
+        try:
+            import jittor as jt
+        except ImportError:
+            jt = None
+        if jt is not None:
+            for c_dt in (torch.complex64, torch.complex128):
+                ct = torch.tensor([0 + 0j, 1 + 0j, 0 + 2j, 0 + 0j], dtype=c_dt, device=device)
+                self.assertEqual(jt.nonzero(ct).cpu().tolist(), [[1], [2]])
+
     def test_empty_tensor_reshape_and_view_inference(self, device):
         e = torch.empty(0, device=device)
         self.assertEqual(tuple(e.reshape(-1, 1).shape), (0, 1))
@@ -199,6 +209,39 @@ class TestArgwhereContracts(JittorTestCase):
 
         with self.assertRaisesRegex(RuntimeError, r"only one dimension can be inferred"):
             e.reshape(-1, -1)
+
+        # numpy integer dimensions follow the same ambiguity check
+        with self.assertRaisesRegex(
+            RuntimeError, r"cannot reshape tensor of 0 elements into shape \[-1, 0\]"
+        ):
+            e.reshape(np.int64(-1), np.int64(0))
+        with self.assertRaisesRegex(
+            RuntimeError, r"cannot reshape tensor of 0 elements into shape \[-1, 0\]"
+        ):
+            e.view(np.int64(-1), np.int64(0))
+
+        # Non-scalar / float tensor shape args must raise TypeError (not scalar-conversion RuntimeError)
+        t6 = torch.empty(6, device=device)
+        with self.assertRaises(TypeError):
+            t6.view(torch.tensor([2, 3], device=device))
+        with self.assertRaises(TypeError):
+            t6.reshape(torch.tensor([2, 3], device=device))
+        with self.assertRaises(TypeError):
+            t6.view(torch.tensor(2.0, device=device), torch.tensor(3, device=device))
+        with self.assertRaises(TypeError):
+            t6.reshape(torch.tensor(2.0, device=device), torch.tensor(3, device=device))
+
+        # Scalar integer tensor dims still work cleanly
+        self.assertEqual(
+            tuple(t6.view(torch.tensor(2, device=device), torch.tensor(3, device=device)).shape),
+            (2, 3),
+        )
+
+        # Meta dim tensor must raise RuntimeError cleanly
+        with self.assertRaises(RuntimeError):
+            torch.empty(6, device="cpu").view(
+                torch.empty((), dtype=torch.int64, device="meta"), 3
+            )
 
     def test_validation_signatures_and_aten_errors(self, device):
         a = torch.tensor([[1, 0, 2], [0, 3, 0]], device=device)

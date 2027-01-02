@@ -131,7 +131,7 @@ def nonzero(x):
     if result is not None:
         return result
     if isinstance(x, Var):
-        if str(x.dtype) in ("complex64", "complex128"):
+        if _jittor_dtype_name(x.dtype) in ("complex64", "complex128"):
             x = (x.real != 0) | (x.imag != 0)
         if x.ndim >= 1 and any(int(s) == 0 for s in x.uncertain_shape):
             from .._core.var import device_scope_like
