@@ -755,6 +755,25 @@ def _install_cpp_fast_dispatch(context, target):
                 conv1d_exec = getattr(conv1d_cls, "execute", None) if conv1d_cls is not None else None
                 cfg_conv(conv1d_exec, conv2d_allowed, conv1d_width_impl)
             conv_extra = (cudnn_conv2d_impl, conv2d_allowed, conv1d_width_impl) if (cudnn_conv2d_impl and conv2d_allowed) else None
+            bn_extra = None
+            try:
+                from jittor.nn.functional import normalization as _jt_norm_mod
+                from jittor._runtime import dispatch as _jt_disp_mod
+                bn_eval_impl = _sole_cuda_impl("nn.batch_norm.eval")
+                bn_extra = (
+                    _jt_norm_mod.__dict__,
+                    _jt_norm_mod._batch_norm_eval,
+                    _jt_norm_mod._batch_norm_eval_coefficients,
+                    _jt_norm_mod._batch_norm_eval_cuda,
+                    _jt_norm_mod._backend_hooks,
+                    _jt_norm_mod._backend_hooks.__dict__,
+                    _jt_disp_mod.__dict__,
+                    _jt_norm_mod._select_kernel,
+                    _jt_norm_mod._ORIG_DISPATCH_CONTEXT,
+                    bn_eval_impl,
+                )
+            except (ImportError, AttributeError) as exc:
+                swallowed("torch/native_api.py _install_cpp_fast_dispatch batch_norm", exc)
 
             extras = {
                 "dropout": None, "relu": res_offers, "silu": (res_offers, silu_impl),
@@ -762,6 +781,7 @@ def _install_cpp_fast_dispatch(context, target):
                 "softmax": softmax_v1_impl, "log_softmax": softmax_v1_impl,
                 "rms_norm": rms_sr_extra, "layer_norm": ln_inf_impl,
                 "conv2d": conv_extra, "conv1d": conv_extra, "embedding": None,
+                "batch_norm": bn_extra,
             }
             from .installers.nn.tf_dispatch import install_functional_fast_and_tf
             install_functional_fast_and_tf(

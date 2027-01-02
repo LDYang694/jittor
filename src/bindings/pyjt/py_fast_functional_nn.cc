@@ -34,6 +34,18 @@ static PyObject* fk_stride = nullptr;
 static PyObject* fk_padding = nullptr;
 static PyObject* fk_dilation = nullptr;
 static PyObject* fk_groups = nullptr;
+static PyObject* fk_training = nullptr;
+static PyObject* fk_momentum = nullptr;
+static PyObject* fk_eval_coeff = nullptr;
+static PyObject* fk_dw_affine = nullptr;
+static PyObject* fk_conv_affine = nullptr;
+static PyObject* fk_bn_eval = nullptr;
+static PyObject* fk_bn_eval_coeff = nullptr;
+static PyObject* fk_bn_eval_cuda = nullptr;
+static PyObject* fk_backend_hooks = nullptr;
+static PyObject* fk_hook_bn_eval = nullptr;
+static PyObject* fk_select_kernel = nullptr;
+static PyObject* fk_dispatch_ctx = nullptr;
 
 inline void ensure_func_kw_interns() {
     if (PREDICT_BRANCH_NOT_TAKEN(!fk_weight)) {
@@ -49,7 +61,48 @@ inline void ensure_func_kw_interns() {
         fk_norm_type = PyUnicode_InternFromString("norm_type");
         fk_scale_grad_by_freq = PyUnicode_InternFromString("scale_grad_by_freq");
         fk_sparse = PyUnicode_InternFromString("sparse");
+        fk_training = PyUnicode_InternFromString("training");
+        fk_momentum = PyUnicode_InternFromString("momentum");
+        fk_eval_coeff = PyUnicode_InternFromString("_jittor_batch_norm_eval_coefficients");
+        fk_dw_affine = PyUnicode_InternFromString("_jt_depthwise_affine");
+        fk_conv_affine = PyUnicode_InternFromString("_jt_conv_affine");
+        fk_bn_eval = PyUnicode_InternFromString("_batch_norm_eval");
+        fk_bn_eval_coeff = PyUnicode_InternFromString("_batch_norm_eval_coefficients");
+        fk_bn_eval_cuda = PyUnicode_InternFromString("_batch_norm_eval_cuda");
+        fk_backend_hooks = PyUnicode_InternFromString("_backend_hooks");
+        fk_hook_bn_eval = PyUnicode_InternFromString("batch_norm_eval_cuda");
+        fk_select_kernel = PyUnicode_InternFromString("select_kernel");
+        fk_dispatch_ctx = PyUnicode_InternFromString("dispatch_context");
     }
+}
+
+inline bool matches_host_cache_version(PyObject* list_obj, Var* v) {
+    if (!PyList_CheckExact(list_obj) || PyList_GET_SIZE(list_obj) != 3) return false;
+    auto token = v->storage_version_token();
+    if (token->externally_visible.load(std::memory_order_relaxed)) return false;
+    const uint64 expected[3] = {
+        static_cast<uint64>(v->id),
+        token->identity,
+        token->value.load(std::memory_order_relaxed),
+    };
+    for (int i = 0; i < 3; ++i) {
+        PyObject* item = PyList_GET_ITEM(list_obj, i);
+        if (!PyLong_CheckExact(item)) return false;
+        unsigned long long got = PyLong_AsUnsignedLongLong(item);
+        if (got == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+            PyErr_Clear();
+            return false;
+        }
+        if (static_cast<uint64>(got) != expected[i]) return false;
+    }
+    return true;
+}
+
+inline bool matches_float_scalar_token(PyObject* tok_obj, double expected) {
+    if (!PyTuple_CheckExact(tok_obj) || PyTuple_GET_SIZE(tok_obj) != 2) return false;
+    if (PyTuple_GET_ITEM(tok_obj, 0) != reinterpret_cast<PyObject*>(&PyFloat_Type)) return false;
+    PyObject* val = PyTuple_GET_ITEM(tok_obj, 1);
+    return PyFloat_CheckExact(val) && PyFloat_AS_DOUBLE(val) == expected;
 }
 
 static std::map<int64, const string*> fast_sr_rms_sources;
@@ -643,6 +696,178 @@ PyObject* fast_functional_nn_call(PyObject* self_obj, PyObject* const* args,
                         }
                     }
                 }
+            } else if (Kind == FOP_BATCH_NORM) {
+                // F.batch_norm(input, running_mean, running_var, weight=None, bias=None,
+                //              training=False, momentum=0.1, eps=1e-5)
+                ensure_func_kw_interns();
+                PyObject* rm_obj = (n >= 2) ? args[1] : nullptr;
+                PyObject* rv_obj = (n >= 3) ? args[2] : nullptr;
+                bool has_weight = (n >= 4);
+                bool has_bias = (n >= 5);
+                bool has_training = (n >= 6);
+                bool has_momentum = (n >= 7);
+                bool has_eps = (n >= 8);
+                PyObject* weight_obj = has_weight ? args[3] : Py_None;
+                PyObject* bias_obj = has_bias ? args[4] : Py_None;
+                PyObject* training_obj = has_training ? args[5] : Py_False;
+                PyObject* momentum_obj = has_momentum ? args[6] : nullptr;
+                PyObject* eps_obj = has_eps ? args[7] : nullptr;
+                bool ok = (n >= 3 && n <= 8);
+                if (ok && kwnames) {
+                    Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+                    for (Py_ssize_t i = 0; i < nkw; ++i) {
+                        PyObject* k = PyTuple_GET_ITEM(kwnames, i);
+                        PyObject* v = args[n + i];
+                        if (k == fk_weight && !has_weight) { has_weight = true; weight_obj = v; }
+                        else if (k == fk_bias && !has_bias) { has_bias = true; bias_obj = v; }
+                        else if (k == fk_training && !has_training) { has_training = true; training_obj = v; }
+                        else if (k == fk_momentum && !has_momentum) { has_momentum = true; momentum_obj = v; }
+                        else if (k == fk_eps && !has_eps) { has_eps = true; eps_obj = v; }
+                        else { ok = false; break; }
+                    }
+                }
+                double mom = 0.1;
+                double eps = 1e-5;
+                if (ok && training_obj == Py_False
+                        && (!momentum_obj || exact_double_arg(momentum_obj, mom))
+                        && (!eps_obj || (exact_double_arg(eps_obj, eps) && std::isfinite(eps)))
+                        && ((void)mom, true)
+                        && runtime_flag_no_grad() && !amp_reg
+                        && PyThreadState_GetID(PyThreadState_Get()) == tid
+                        && PyList_GET_SIZE(ac) == 0
+                        && accelerator_backend_id() == BackendId::Cuda
+                        && extra && PyTuple_CheckExact(extra) && PyTuple_GET_SIZE(extra) == 10
+                        && rm_obj && rv_obj
+                        && is_plain_compat_var(rm_obj, ttype, ptype)
+                        && !has_blocking_torch_wrapper_state(rm_obj)
+                        && is_plain_compat_var(rv_obj, ttype, ptype)
+                        && !has_blocking_torch_wrapper_state(rv_obj)
+                        && (weight_obj == Py_None || (is_plain_compat_var(weight_obj, ttype, ptype)
+                            && !has_blocking_torch_wrapper_state(weight_obj)))
+                        && (bias_obj == Py_None || (is_plain_compat_var(bias_obj, ttype, ptype)
+                            && !has_blocking_torch_wrapper_state(bias_obj)))) {
+                    PyObject* norm_dict = PyTuple_GET_ITEM(extra, 0);
+                    PyObject* orig_bn_eval = PyTuple_GET_ITEM(extra, 1);
+                    PyObject* orig_bn_coeff = PyTuple_GET_ITEM(extra, 2);
+                    PyObject* orig_bn_cuda = PyTuple_GET_ITEM(extra, 3);
+                    PyObject* orig_hooks = PyTuple_GET_ITEM(extra, 4);
+                    PyObject* orig_hooks_dict = PyTuple_GET_ITEM(extra, 5);
+                    PyObject* disp_dict = PyTuple_GET_ITEM(extra, 6);
+                    PyObject* orig_sel = PyTuple_GET_ITEM(extra, 7);
+                    PyObject* orig_dctx = PyTuple_GET_ITEM(extra, 8);
+                    PyObject* bn_eval_impl = PyTuple_GET_ITEM(extra, 9);
+                    static FuncKernelEpochCache bn_cache;
+                    const uint64_t bn_epoch = kernel_registry_epoch();
+                    if (bn_cache.epoch != bn_epoch || bn_cache.extra != extra) {
+                        bn_cache.epoch = bn_epoch;
+                        bn_cache.extra = extra;
+                        bn_cache.ok = kernel_cuda_has_no_candidates("nn.batch_norm.eval")
+                            || (bn_eval_impl && bn_eval_impl != Py_None
+                                && kernel_cuda_sole_candidate("nn.batch_norm.eval", bn_eval_impl));
+                    }
+                    PyObject* hook_override = PyDict_GetItem(orig_hooks_dict, fk_hook_bn_eval);
+                    bool hooks_ok = bn_cache.ok
+                        && (!hook_override || hook_override == Py_None)
+                        && PyDict_GetItem(norm_dict, fk_bn_eval) == orig_bn_eval
+                        && PyDict_GetItem(norm_dict, fk_bn_eval_coeff) == orig_bn_coeff
+                        && PyDict_GetItem(norm_dict, fk_bn_eval_cuda) == orig_bn_cuda
+                        && PyDict_GetItem(norm_dict, fk_backend_hooks) == orig_hooks
+                        && PyDict_GetItem(disp_dict, fk_select_kernel) == orig_sel
+                        && PyDict_GetItem(disp_dict, fk_dispatch_ctx) == orig_dctx;
+                    if (hooks_ok) {
+                        PyObject** xdict = _PyObject_GetDictPtr(args[0]);
+                        bool has_affine_offer = xdict && *xdict
+                            && (PyDict_GetItem(*xdict, fk_dw_affine) != nullptr
+                                || PyDict_GetItem(*xdict, fk_conv_affine) != nullptr);
+                        Var* xv = GET_RAW_PTR(VarHolder, args[0])->var;
+                        Var* rmv = GET_RAW_PTR(VarHolder, rm_obj)->var;
+                        Var* rvv = GET_RAW_PTR(VarHolder, rv_obj)->var;
+                        const bool w_var = (weight_obj != Py_None);
+                        const bool b_var = (bias_obj != Py_None);
+                        Var* wv = w_var ? GET_RAW_PTR(VarHolder, weight_obj)->var : nullptr;
+                        Var* bv = b_var ? GET_RAW_PTR(VarHolder, bias_obj)->var : nullptr;
+                        const int nd = static_cast<int>(xv->shape.size());
+                        const NanoString xdt = xv->dtype();
+                        if (!has_affine_offer && nd >= 2 && nd <= 5 && xv->num > 0
+                                && (xdt == ns_float32 || xdt == ns_float16
+                                    || xdt == ns_bfloat16 || xdt == ns_float64)
+                                && xv->placement.explicit_backend
+                                && xv->placement.device.backend == BackendId::Cuda
+                                && rmv->shape.size() == 1 && rmv->shape[0] == xv->shape[1]
+                                && rvv->shape.size() == 1 && rvv->shape[0] == xv->shape[1]
+                                && rmv->placement == xv->placement && rmv->device_id == xv->device_id
+                                && rvv->placement == xv->placement && rvv->device_id == xv->device_id
+                                && (!w_var || (wv->shape.size() == 1 && wv->shape[0] == xv->shape[1]
+                                               && wv->placement == xv->placement
+                                               && wv->device_id == xv->device_id))
+                                && (!b_var || (bv->shape.size() == 1 && bv->shape[0] == xv->shape[1]
+                                               && bv->placement == xv->placement
+                                               && bv->device_id == xv->device_id))) {
+                            PyObject** rvdict = _PyObject_GetDictPtr(rv_obj);
+                            PyObject* cached = (rvdict && *rvdict) ? PyDict_GetItem(*rvdict, fk_eval_coeff) : nullptr;
+                            if (cached && PyTuple_CheckExact(cached) && PyTuple_GET_SIZE(cached) == 2) {
+                                PyObject* key = PyTuple_GET_ITEM(cached, 0);
+                                PyObject* pair = PyTuple_GET_ITEM(cached, 1);
+                                if (PyTuple_CheckExact(key) && PyTuple_GET_SIZE(key) == 11
+                                        && PyTuple_CheckExact(pair) && PyTuple_GET_SIZE(pair) == 2) {
+                                    auto dctx = query_dispatch_context(nullptr, 0);
+                                    PyObject* k_eps = PyTuple_GET_ITEM(key, 6);
+                                    PyObject* k_amp = PyTuple_GET_ITEM(key, 8);
+                                    PyObject* k_b = PyTuple_GET_ITEM(key, 9);
+                                    PyObject* k_dev = PyTuple_GET_ITEM(key, 10);
+                                    int64 k_amp_v = -1, k_dev_v = -1;
+                                    bool key_ok = dctx.backend == "cuda"
+                                        && dctx.device_id == xv->device_id
+                                        && PyTuple_GET_ITEM(key, 2) == (w_var ? Py_True : Py_False)
+                                        && PyTuple_GET_ITEM(key, 4) == (b_var ? Py_True : Py_False)
+                                        && PyTuple_GET_ITEM(key, 7) == Py_True
+                                        && PyFloat_CheckExact(k_eps) && PyFloat_AS_DOUBLE(k_eps) == eps
+                                        && exact_int_arg(k_amp, k_amp_v) && k_amp_v == 0
+                                        && PyUnicode_CheckExact(k_b) && PyUnicode_CompareWithASCIIString(k_b, "cuda") == 0
+                                        && exact_int_arg(k_dev, k_dev_v) && k_dev_v == dctx.device_id
+                                        && matches_host_cache_version(PyTuple_GET_ITEM(key, 0), rmv)
+                                        && matches_host_cache_version(PyTuple_GET_ITEM(key, 1), rvv)
+                                        && (w_var ? matches_host_cache_version(PyTuple_GET_ITEM(key, 3), wv)
+                                                  : matches_float_scalar_token(PyTuple_GET_ITEM(key, 3), 1.0))
+                                        && (b_var ? matches_host_cache_version(PyTuple_GET_ITEM(key, 5), bv)
+                                                  : matches_float_scalar_token(PyTuple_GET_ITEM(key, 5), 0.0));
+                                    PyObject* scale_obj = PyTuple_GET_ITEM(pair, 0);
+                                    PyObject* shift_obj = PyTuple_GET_ITEM(pair, 1);
+                                    if (key_ok && PyObject_TypeCheck(scale_obj, &PyjtVarHolder.ht_type)
+                                            && PyObject_TypeCheck(shift_obj, &PyjtVarHolder.ht_type)) {
+                                        Var* sv = GET_RAW_PTR(VarHolder, scale_obj)->var;
+                                        Var* shv = GET_RAW_PTR(VarHolder, shift_obj)->var;
+                                        if (sv->shape.size() == 1 && sv->shape[0] == xv->shape[1]
+                                                && shv->shape.size() == 1 && shv->shape[0] == xv->shape[1]
+                                                && sv->placement == xv->placement && sv->device_id == xv->device_id
+                                                && shv->placement == xv->placement && shv->device_id == xv->device_id
+                                                && sv->is_stop_grad() && shv->is_stop_grad()) {
+                                            NanoVector bdims;
+                                            if (nd == 2) bdims = {0};
+                                            else if (nd == 3) bdims = {0, 2};
+                                            else if (nd == 4) bdims = {0, 2, 3};
+                                            else bdims = {0, 2, 3, 4};
+                                            static auto make_bcast_bn = op_constructor<VarPtr, Var*, Var*, NanoVector>("broadcast_to");
+                                            static auto make_bin_bn = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
+                                            static auto make_cast_bn = op_constructor<VarPtr, Var*, NanoString>("unary");
+                                            GraphEntryScope entry{true};
+                                            PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(ttype));
+                                            TensorPlacementScope place(xv->placement);
+                                            VarPtr sb = make_bcast_bn(sv, xv, bdims);
+                                            VarPtr bb = make_bcast_bn(shv, xv, bdims);
+                                            VarPtr prod = make_bin_bn(xv, sb.ptr, ns_multiply);
+                                            VarPtr out = make_bin_bn(prod.ptr, bb.ptr, ns_add);
+                                            if (out->dtype() != xdt && (xdt == ns_float16 || xdt == ns_bfloat16)) {
+                                                out = make_cast_bn(out.ptr, xdt);
+                                            }
+                                            return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -665,6 +890,8 @@ template PyObject* fast_functional_nn_call<FOP_CONV2D>(
 template PyObject* fast_functional_nn_call<FOP_CONV1D>(
     PyObject*, PyObject* const*, size_t, PyObject*);
 template PyObject* fast_functional_nn_call<FOP_EMBEDDING>(
+    PyObject*, PyObject* const*, size_t, PyObject*);
+template PyObject* fast_functional_nn_call<FOP_BATCH_NORM>(
     PyObject*, PyObject* const*, size_t, PyObject*);
 
 } // namespace compat_fast_detail
