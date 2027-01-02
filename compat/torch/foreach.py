@@ -9,7 +9,18 @@ import numbers as _numbers
 from functools import wraps as _wraps
 
 import jittor as jt
+from ._dispatch_mode import _active_threads, any_torch_dispatch_mode_on_stack
 from .tensor_state import compatibility_owner
+
+_CUDA_API = None
+
+
+def _get_cuda_api():
+    global _CUDA_API
+    if _CUDA_API is None:
+        from .installers.cuda import api as _cuda_api
+        _CUDA_API = _cuda_api
+    return _CUDA_API
 
 
 def _validate_tensor_list(tensors, op_name):
@@ -35,11 +46,17 @@ def _plain_scalar(value):
     return type(value) is float or (type(value) is int and -(1 << 63) <= value < (1 << 63))
 
 
+def _plain_tensor_fastpath_ok(tensor):
+    return (_get_cuda_api()._torch_function_override(tensor) is None
+            and getattr(tensor, "__torch_dispatch__", None) is None
+            and not (_active_threads and any_torch_dispatch_mode_on_stack())
+            and not jt.core._state_capture_active() and not jt.core.graph_capture_active())
+
+
 def _can_stream(torch_mod, items, columns):
     """Prove that no write can affect a subsequent read, without materializing."""
     tensor = torch_mod.Tensor
-    if (tensor.__torch_function__ is not torch_mod._C._disabled_torch_function_impl
-            or jt.core._state_capture_active() or jt.core.graph_capture_active()):
+    if not _plain_tensor_fastpath_ok(tensor):
         return False
     no_grad = jt.flags.no_grad
     written = set()
@@ -114,7 +131,14 @@ def _staged_results(torch_mod, name, items, columns, alpha):
             return [a + b for a, b in zip(items, columns[0])]
         return [a + b * alpha for a, b in zip(items, columns[0])]
     if name == "addcdiv":
-        return [a + v * (b / c) for a, b, c, v in zip(items, *columns)]
+        tensor = torch_mod.Tensor
+        lazy = jt.flags.no_grad and not jt.flags.amp_reg and _plain_tensor_fastpath_ok(tensor)
+        return [
+            a + v * (jt.divide(b, c) if (lazy and type(b) is type(c) is tensor
+                     and b.placement_backend == c.placement_backend == 1 and b.device_id == c.device_id
+                     and b.dtype is c.dtype and b.dtype.is_floating_point) else (b / c))
+            for a, b, c, v in zip(items, *columns)
+        ]
     if name == "addcmul":
         return [a + v * (b * c) for a, b, c, v in zip(items, *columns)]
     if name == "lerp":
@@ -306,64 +330,14 @@ def _foreach_inplace(name, items, *columns, alpha=1):
 
 
 def _apply_unary_op(torch_mod, name, tensor):
-    if name == "abs":
-        return torch_mod.abs(tensor)
-    if name == "acos":
-        return torch_mod.acos(tensor)
-    if name == "asin":
-        return torch_mod.asin(tensor)
-    if name == "atan":
-        return torch_mod.atan(tensor)
-    if name == "ceil":
-        return torch_mod.ceil(tensor)
-    if name == "cos":
-        return torch_mod.cos(tensor)
-    if name == "cosh":
-        return torch_mod.cosh(tensor)
-    if name == "erf":
-        return torch_mod.erf(tensor)
     if name == "erfc":
         return 1.0 - torch_mod.erf(tensor)
-    if name == "exp":
-        return torch_mod.exp(tensor)
-    if name == "expm1":
-        return torch_mod.expm1(tensor)
-    if name == "floor":
-        return torch_mod.floor(tensor)
     if name == "frac":
         return tensor - torch_mod.trunc(tensor)
-    if name == "lgamma":
-        return torch_mod.lgamma(tensor)
-    if name == "log":
-        return torch_mod.log(tensor)
-    if name == "log10":
-        return torch_mod.log10(tensor)
-    if name == "log1p":
-        return torch_mod.log1p(tensor)
-    if name == "log2":
-        return torch_mod.log2(tensor)
     if name == "neg":
         return -tensor
-    if name == "reciprocal":
-        return torch_mod.reciprocal(tensor)
-    if name == "round":
-        return torch_mod.round(tensor)
-    if name == "sigmoid":
-        return torch_mod.sigmoid(tensor)
-    if name == "sign":
-        return torch_mod.sign(tensor)
-    if name == "sin":
-        return torch_mod.sin(tensor)
-    if name == "sinh":
-        return torch_mod.sinh(tensor)
-    if name == "sqrt":
-        return torch_mod.sqrt(tensor)
-    if name == "tan":
-        return torch_mod.tan(tensor)
-    if name == "tanh":
-        return torch_mod.tanh(tensor)
-    if name == "trunc":
-        return torch_mod.trunc(tensor)
+    if name in _UNARY_NAMES:
+        return getattr(torch_mod, name)(tensor)
     raise NotImplementedError("_foreach_%s is not supported" % name)
 
 
@@ -489,17 +463,12 @@ def _foreach_add_(self, other=_UNSET, *, alpha=_UNSET, scalar=_UNSET, scalars=_U
             and _plain_scalar(alpha) and alpha == 1 and jt.flags.no_grad):
         a, b = items
         mod = compatibility_owner(jt)
-        if (type(a) is type(b) is mod.Tensor
-                and a.placement_backend == b.placement_backend == 1
-                and a.device_id == b.device_id and a.shape == b.shape
-                and a.dtype is b.dtype is mod.float32
-                and a._storage_is_contiguous() and b._storage_is_contiguous()
-                and not a._is_view() and not b._is_view()
+        if (type(a) is type(b) is mod.Tensor and a.placement_backend == b.placement_backend == 1
+                and a.device_id == b.device_id and a.shape == b.shape and a.dtype is b.dtype is mod.float32
+                and a._storage_is_contiguous() and b._storage_is_contiguous() and not a._is_view() and not b._is_view()
                 and a._step_guarded_storage_version() and b._step_guarded_storage_version()
-                and a._mem_ptr_now != b._mem_ptr_now
-                and not a._storage_offset() and not b._storage_offset()
-                and a.__torch_function__ is b.__torch_function__ is mod._C._disabled_torch_function_impl
-                and not jt.core._state_capture_active() and not jt.core.graph_capture_active()):
+                and a._mem_ptr_now != b._mem_ptr_now and not a._storage_offset() and not b._storage_offset()
+                and _plain_tensor_fastpath_ok(mod.Tensor)):
             result = a + b
             a.copy_(result)
             b.copy_(result)
@@ -770,8 +739,6 @@ for _name in _SIMPLE_BINARY_NAMES:
 
 
 def _with_torch_function(fn):
-    # Preserve the public callable, argument containers and keyword spelling.
-    # Exact frontend tensors and Python scalars have no custom dispatch.
     @_wraps(fn)
     def public(*args, **kwargs):
         tensor = compatibility_owner(jt).Tensor
@@ -785,12 +752,13 @@ def _with_torch_function(fn):
                     continue
             elif kind is tensor or kind in (int, float, bool, type(None)):
                 continue
-            from .wrapper_subclass import dispatch_torch_function
-            handled, result = dispatch_torch_function(public, args, kwargs)
-            if handled:
-                return result
             break
-        return fn(*args, **kwargs)
+        else:
+            if _get_cuda_api()._torch_function_override(tensor) is None:
+                return fn(*args, **kwargs)
+        from .wrapper_subclass import dispatch_torch_function
+        handled, result = dispatch_torch_function(public, args, kwargs)
+        return result if handled else fn(*args, **kwargs)
     return public
 
 

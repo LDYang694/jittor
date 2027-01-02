@@ -196,6 +196,35 @@ class TestForeachInplace:
                 assert torch.cuda.max_memory_allocated() - before <= one_result
                 assert torch.cuda.memory_allocated() <= before
 
+    @onlyCUDA
+    def test_addcdiv_and_reciprocal_preserve_dtype_under_autocast(self, device):
+        # FP32 values > 65504 must not downcast/overflow to inf under FP16 autocast.
+        a = _ready(torch.tensor([1.0, 2.0], device=device, dtype=torch.float32))
+        b = _ready(torch.tensor([1e5, 2e5], device=device, dtype=torch.float32))
+        c = _ready(torch.tensor([1.0, 1.0], device=device, dtype=torch.float32))
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            torch._foreach_addcdiv_([a], [b], [c], value=1.0)
+        assert a.dtype == torch.float32
+        np.testing.assert_allclose(_array(a), [100001.0, 200002.0], rtol=0, atol=0)
+
+        # FP16 inputs must not upcast to FP32 and trigger destination cast errors under amp_prefer32.
+        a16 = _ready(torch.tensor([1.0, 2.0], device=device, dtype=torch.float16))
+        b16 = _ready(torch.tensor([4.0, 6.0], device=device, dtype=torch.float16))
+        c16 = _ready(torch.tensor([2.0, 3.0], device=device, dtype=torch.float16))
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float32):
+            torch._foreach_addcdiv_([a16], [b16], [c16], value=0.5)
+        assert a16.dtype == torch.float16
+        np.testing.assert_allclose(_array(a16), [2.0, 3.0], rtol=1e-3, atol=1e-3)
+
+        # Reciprocal CUDA FP32 fast path must also preserve FP32 precision under FP16 autocast.
+        r0 = _ready(torch.tensor([1e5, 2e5], device=device, dtype=torch.float32))
+        r1 = _ready(torch.tensor([1.0, 2.0], device=device, dtype=torch.float32))
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            torch._foreach_add_([r0, r1], [r1, r0])
+        assert r0.dtype == torch.float32 and r1.dtype == torch.float32
+        np.testing.assert_allclose(_array(r0), [100001.0, 200002.0], rtol=0, atol=0)
+        np.testing.assert_allclose(_array(r1), [100001.0, 200002.0], rtol=0, atol=0)
+
     def test_duplicate_and_later_reads(self, device):
         def pair():
             return [_ready(torch.tensor(v, device=device)) for v in ([1., 2.], [3., 4.])]
@@ -486,9 +515,90 @@ def test_custom_tensor_is_not_streamed():
         def __torch_function__(cls, func, types, args=(), kwargs=None):
             return NotImplemented
 
+    plain = _ready(torch.ones(2))
+    other = _ready(torch.ones(2))
+    assert foreach._can_stream(torch, [plain], ())
+    assert foreach._can_stream(torch, [plain], ([other],))
+
+    param = _ready(torch.nn.Parameter(torch.ones(2), requires_grad=False))
+    buf = _ready(torch.nn.Buffer(torch.ones(2)))
+    assert not foreach._can_stream(torch, [param], ())
+    assert not foreach._can_stream(torch, [buf], ())
+
     t = torch.Tensor._make_subclass(Custom, _ready(torch.ones(2)), False)
     assert not foreach._can_stream(torch, [t], ())
-    assert not foreach._can_stream(torch, [_ready(torch.ones(2))], ([t],))
+    assert not foreach._can_stream(torch, [plain], ([t],))
+
+    class Wrapper(torch.Tensor):
+        @staticmethod
+        def __new__(cls, inner):
+            return torch.Tensor._make_wrapper_subclass(
+                cls, inner.shape, dtype=inner.dtype, device=inner.device, requires_grad=False
+            )
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            return NotImplemented
+
+    w = Wrapper(_ready(torch.ones(2)))
+    assert not foreach._can_stream(torch, [w], ())
+    assert not foreach._can_stream(torch, [plain], ([w],))
+
+
+def test_torch_dispatch_mode_and_patched_tensor_hooks_bypass_streaming():
+    x = _ready(torch.tensor([1., 2.]))
+    y = _ready(torch.tensor([3., 4.]))
+    assert foreach._can_stream(torch, [x], ([y],))
+
+    seen = []
+
+    class RecordingMode(torch.utils._python_dispatch.TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            seen.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with RecordingMode():
+        assert not foreach._can_stream(torch, [x], ([y],))
+        torch._foreach_add_([x], [y])
+    assert seen
+    _ready(x)
+    assert foreach._can_stream(torch, [x], ([y],))
+    np.testing.assert_array_equal(_array(x), [4., 6.])
+
+    x2 = _ready(torch.tensor([1., 2.]))
+    y2 = _ready(torch.tensor([3., 4.]))
+    orig_raw_tf = torch.Tensor.__dict__["__torch_function__"]
+    tf_calls = []
+
+    @classmethod
+    def custom_tensor_tf(cls, func, types, args=(), kwargs=None):
+        tf_calls.append(func)
+        return orig_raw_tf.__get__(None, cls)(func, types, args, kwargs)
+
+    try:
+        torch.Tensor.__torch_function__ = custom_tensor_tf
+        assert not foreach._can_stream(torch, [x2], ([y2],))
+        torch._foreach_add_([x2], [y2])
+        assert torch._foreach_add_ in tf_calls
+    finally:
+        torch.Tensor.__torch_function__ = orig_raw_tf
+        jt.core._invalidate_frontend_policies()
+    _ready(x2)
+    assert foreach._can_stream(torch, [x2], ([y2],))
+    np.testing.assert_array_equal(_array(x2), [4., 6.])
+
+    x3 = _ready(torch.tensor([1., 2.]))
+    y3 = _ready(torch.tensor([3., 4.]))
+    try:
+        torch.Tensor.__torch_dispatch__ = classmethod(lambda cls, func, types, args=(), kwargs=None: NotImplemented)
+        assert not foreach._can_stream(torch, [x3], ([y3],))
+    finally:
+        delattr(torch.Tensor, "__torch_dispatch__")
+        jt.core._invalidate_frontend_policies()
+    assert foreach._can_stream(torch, [x3], ([y3],))
 
 
 def test_staged_operations_skip_stream_guard(monkeypatch):
