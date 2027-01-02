@@ -1625,7 +1625,7 @@ def install(ctx):
     _bind_missing(g, "dstack", dstack)
     _bind_missing(g, "column_stack", column_stack)
     from .shape import (
-        atleast_1d, atleast_2d, atleast_3d,
+        _tensor_rot90, atleast_1d, atleast_2d, atleast_3d,
         broadcast_tensors, fliplr, flipud, roll, rot90, tensor_flip,
     )
     Var.flip = tensor_flip
@@ -1638,7 +1638,7 @@ def install(ctx):
     _bind_missing(g, "rot90", rot90)
     _bind_missing(Var, "fliplr", fliplr)
     _bind_missing(Var, "flipud", flipud)
-    _bind_missing(Var, "rot90", rot90)
+    _bind_missing(Var, "rot90", _tensor_rot90)
     register_api_bindings(
         g, "torch", ("atleast_1d", "atleast_2d", "atleast_3d", "broadcast_tensors", "flipud", "rot90"),
         Fidelity.APPROXIMATE,

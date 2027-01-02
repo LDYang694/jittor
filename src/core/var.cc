@@ -858,7 +858,7 @@ bool Var::alloc(Allocator* allocator) {
                 x_storage_cap = x->storage_capacity_bytes;
             }
             if (!x_mem_ptr && abs_offset >= 0 && x_alloc
-                    && x_alloc->share_with(0, x_allocation, 0)) {
+                    && (x_allocation == 0 || x_alloc->share_with(0, x_allocation, 0))) {
                 std::lock_guard<std::mutex> ring_guard(share_ring_mutex());
                 storage_offset_bytes = static_cast<size_t>(abs_offset);
                 storage_capacity_bytes = x_storage_cap >= 0 ? x_storage_cap : -1;

@@ -69,7 +69,14 @@ def _matches(kind, value):
 _ARITHMETIC = frozenset(("add", "sub", "mul", "div", "add_", "sub_", "mul_", "div_"))
 
 
-def _mismatch(name, signature, args, kwargs, *, packet):
+def _format_declaration(name, overload, signature):
+    decl_name = f"aten::{name}" if overload in (None, "default") else f"aten::{name}.{overload}"
+    if overload and (overload == "out" or overload.endswith("_out")) and signature.endswith("Tensor out"):
+        return f"{decl_name}({signature[:-10]}Tensor(a!) out) -> Tensor(a!)"
+    return f"{decl_name}({signature}) -> Tensor"
+
+
+def _mismatch(name, signature, args, kwargs, *, packet, overload=None):
     params = _parameters(signature)
     if len(args) > len(params) and not signature.endswith("..."):
         return "received too many positional arguments."
@@ -98,8 +105,13 @@ def _mismatch(name, signature, args, kwargs, *, packet):
         if not _matches(kind, value):
             expected = {"Scalar": "number", "int[]": "List[int]"}.get(kind, kind)
             actual = "Tensor" if isinstance(value, jt.Var) else type(value).__name__
-            return (f"Expected a value of type '{expected}' for argument '{key}' "
-                    f"but instead found type '{actual}'.\nPosition: {i}")
+            msg = (f"Expected a value of type '{expected}' for argument '{key}' "
+                   f"but instead found type '{actual}'.\nPosition: {i}")
+            if not packet:
+                decl = _format_declaration(name, overload, signature)
+                msg += (f"\nValue: {value!r}\nDeclaration: {decl}\n"
+                        f"Cast error details: Unable to cast {value} to {expected}")
+            return msg
     if remaining:
         return "received duplicate or unexpected keyword arguments."
     return None
@@ -128,9 +140,12 @@ def bind_eager(name, overload, args, kwargs):
     if name in ("view", "reshape", "_unsafe_view") and overload == "default":
         return args, kwargs
     signature = SIGNATURES[name][overload]
-    error = _mismatch(name, signature, args, kwargs, packet=False)
+    error = _mismatch(name, signature, args, kwargs, packet=False, overload=overload)
     if error:
-        raise RuntimeError(f"aten::{name}() {error} Declaration: aten::{name}({signature}) -> Tensor")
+        if "Declaration:" in error:
+            raise RuntimeError(f"aten::{name}() {error}")
+        decl = _format_declaration(name, overload, signature)
+        raise RuntimeError(f"aten::{name}() {error} Declaration: {decl}")
     # Frontend functions often use 'input' for 'self' or a different
     # spelling for the second argument. Pass the contiguous prefix by position.
     params = _parameters(signature)

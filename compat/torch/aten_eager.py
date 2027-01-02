@@ -468,6 +468,9 @@ def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default")
     if kwargs.get("out") is not None:
         if name == "take_along_dim":
             return function(*args, **kwargs)
+        if name == "rot90":
+            from .installers.numerical.shape import _rot90_out
+            return _rot90_out(torch_mod, *args, **kwargs)
         from .installers.core import _out_without_derivative, _write_tensor_out
         inner_kw = dict(kwargs)
         out = inner_kw.pop("out")
@@ -499,6 +502,9 @@ def _aten_result(torch_mod, name, function, args, kwargs, overload):
         return call_aten_nn_kernel(torch_mod, name, args, kwargs, overload=overload)
     if name == "save":
         raise RuntimeError("aten::save() cannot convert a Python value to type 't'")
+    if name == "rot90":
+        from .installers.numerical.shape import _rot90_eager
+        return _rot90_eager(*args, **kwargs)
     if name == "tensor":
         cast = {"int": int, "float": float, "bool": bool, "complex": complex}[overload]
         return function(cast(args[0]), **kwargs)

@@ -42,7 +42,10 @@ def register(_ops):
     _ops("resize_as_", "", default='Tensor self, Tensor the_template, *, MemoryFormat? memory_format=None')
     _ops("rms_norm", "", default='Tensor input, SymInt[] normalized_shape, Tensor? weight=None, float? eps=None')
     _ops("roll", "default", default='Tensor self, SymInt[1] shifts, int[1] dims=[]')
-    _ops("rot90", "", default='Tensor self, int k=1, int[] dims=[0, 1]')
+    _ops("rot90", "",
+         default='Tensor self, int k=1, int[] dims=[0, 1]',
+         out='Tensor self, int k=1, int[] dims=[0, 1], *, Tensor out',
+    )
     _ops("round", "default decimals out decimals_out",
          default='Tensor self',
          decimals='Tensor self, *, int decimals',
