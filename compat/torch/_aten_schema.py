@@ -130,7 +130,7 @@ def bind_eager(name, overload, args, kwargs):
     signature = SIGNATURES[name][overload]
     error = _mismatch(name, signature, args, kwargs, packet=False)
     if error:
-        raise RuntimeError(f"aten::{name}() {error}")
+        raise RuntimeError(f"aten::{name}() {error} Declaration: aten::{name}({signature}) -> Tensor")
     # Frontend functions often use 'input' for 'self' or a different
     # spelling for the second argument. Pass the contiguous prefix by position.
     params = _parameters(signature)
