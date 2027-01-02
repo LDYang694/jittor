@@ -1399,8 +1399,8 @@ build_config = BuildConfig(
           for name in (
               "runtime_state", "elementwise_f32", "elementwise_16f", "reduce_scan",
               "segmented_ops", "nn_loss_softmax", "sorting_cub", "indexing_shape",
-              "vision_pool", "gemm_sdpa", "cat_norm_indexing", "strided_to_dense",
-              "linalg", "eager_misc_f32",
+              "vision_pool", "gemm_sdpa", "sdpa_padded_d", "cat_norm_indexing",
+              "strided_to_dense", "linalg", "eager_misc_f32",
           )),
     ) if has_cuda else (),
     backend_link_flags=cuda_link_flags,

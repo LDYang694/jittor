@@ -3173,7 +3173,7 @@ static inline void launch_sdpa_fwd_16f_t(
             static_cast<const uint16_t*>(v), v_sb, v_sh, v_ss,
             static_cast<uint16_t*>(out),
             Hq, group_size, Lq, Lk, scale);
-    } else {
+    } else if (D == 128) {
         auto fn = k_sdpa_fwd_16f_d128<IS_BF16, IS_CAUSAL, SEQ_MAJOR>;
         configure_sdpa_max_smem<decltype(fn), k_sdpa_fwd_16f_d128<IS_BF16, IS_CAUSAL, SEQ_MAJOR>>();
         int64_t q_tiles = (Lq + 63) / 64;
@@ -3184,6 +3184,11 @@ static inline void launch_sdpa_fwd_16f_t(
             static_cast<const uint16_t*>(v), v_sb, v_sh, v_ss,
             static_cast<uint16_t*>(out),
             Hq, group_size, Lq, Lk, scale);
+    } else {
+        launch_sdpa_fwd_16f_padded(
+            q, k, v, out, bh, Hq, group_size, Lq, Lk, D,
+            q_sb, q_sh, q_ss, k_sb, k_sh, k_ss, v_sb, v_sh, v_ss,
+            scale, IS_BF16, IS_CAUSAL, SEQ_MAJOR, st);
     }
 }
 
@@ -3224,9 +3229,10 @@ static inline void launch_sdpa_fwd_f32_t(
 } // namespace
 
 bool cuda_fast_sdpa_fwd_supported(int dtype_id, int64_t D, int dev_id) {
-    if (D != 64 && D != 128) return false;
-    if (dtype_id == 0) return true;
-    if (dtype_id == 1 || dtype_id == 2) return sdpa_fwd_16f_sm80_available(dev_id);
+    if (dtype_id == 0) return D == 64 || D == 128;
+    if (dtype_id == 1 || dtype_id == 2) {
+        return D >= 1 && D <= 160 && sdpa_fwd_16f_sm80_available(dev_id);
+    }
     return false;
 }
 
@@ -3240,13 +3246,19 @@ bool cuda_fast_sdpa_fwd(
 ) {
     if (B <= 0 || Hq <= 0 || Hkv <= 0 || Lq <= 0 || Lk <= 0) return false;
     if (Hq % Hkv != 0) return false;
-    if (D != 64 && D != 128) return false;
+    if (dtype_id == 0) {
+        if (D != 64 && D != 128) return false;
+    } else if (dtype_id == 1 || dtype_id == 2) {
+        if (D < 1 || D > 160) return false;
+    } else {
+        return false;
+    }
     constexpr int64_t kSdpaMaxSeqLen = 1LL << 20;
     if (!std::isfinite(scale)) return false;
     if (Lq > kSdpaMaxSeqLen || Lk > kSdpaMaxSeqLen || Hq > 0x7fffffffLL) return false;
     if (B > INT64_MAX / Hq) return false;
     const int64_t bh = B * Hq;
-    const int64_t q_tiles = (D == 64) ? ((Lq + 63) / 64) : ((Lq + 31) / 32);
+    const int64_t q_tiles = (dtype_id == 0 && D == 128) ? ((Lq + 31) / 32) : ((Lq + 63) / 64);
     if (bh <= 0 || q_tiles <= 0 || bh > (0x7fffffffLL / q_tiles)) return false;
     if (!cuda_fast_sdpa_fwd_supported(dtype_id, D, -1)) return false;
 

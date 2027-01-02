@@ -350,5 +350,13 @@ std::mutex& lib_path_mutex();
 const std::string& registered_lib_path(int kind);
 void* try_open_shared_lib(const std::string& custom, const char* const* names, int count);
 
+void launch_sdpa_fwd_16f_padded(
+    const void* q, const void* k, const void* v, void* out,
+    int64_t bh, int Hq, int group_size, int Lq, int Lk, int D,
+    int64_t q_sb, int64_t q_sh, int64_t q_ss,
+    int64_t k_sb, int64_t k_sh, int64_t k_ss,
+    int64_t v_sb, int64_t v_sh, int64_t v_ss,
+    float scale, bool is_bf16, bool is_causal, bool seq_major, cudaStream_t st);
+
 } // namespace fast_ops_detail
 } // namespace jittor
