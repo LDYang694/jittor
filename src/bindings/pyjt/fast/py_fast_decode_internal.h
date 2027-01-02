@@ -45,6 +45,7 @@ enum FuncOpKind {
     FOP_CONV2D = 8,
     FOP_CONV1D = 9,
     FOP_EMBEDDING = 10,
+    FOP_BATCH_NORM = 11,
 };
 
 struct FuncKernelEpochCache {
@@ -67,6 +68,8 @@ extern template PyObject* fast_functional_nn_call<FOP_CONV2D>(
 extern template PyObject* fast_functional_nn_call<FOP_CONV1D>(
     PyObject*, PyObject* const*, size_t, PyObject*);
 extern template PyObject* fast_functional_nn_call<FOP_EMBEDDING>(
+    PyObject*, PyObject* const*, size_t, PyObject*);
+extern template PyObject* fast_functional_nn_call<FOP_BATCH_NORM>(
     PyObject*, PyObject* const*, size_t, PyObject*);
 
 } // namespace compat_fast_detail

@@ -565,7 +565,7 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
         int repr_kind;
         bool bind_c_nn;
     };
-    static const FastFopMeta metas[11] = {
+    static const FastFopMeta metas[12] = {
         {"dropout", "dropout", "torch.nn.functional",
          "Randomly zeroes some elements of the input tensor during training.",
          "(input, p=0.5, training=True, inplace=False)",
@@ -610,6 +610,10 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
          "A simple lookup table that looks up embeddings in a fixed dictionary and size.",
          "(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False)",
          compat_fast_detail::fast_functional_nn_call<FOP_EMBEDDING>, 0, false},
+        {"batch_norm", "batch_norm", "torch.nn.functional",
+         "Applies Batch Normalization for each channel across a batch of data.",
+         "(input, running_mean, running_var, weight=None, bias=None, training=False, momentum=0.1, eps=1e-05)",
+         compat_fast_detail::fast_functional_nn_call<FOP_BATCH_NORM>, 0, false},
     };
     int idx = -1;
     if (strcmp(name, "dropout") == 0) idx = FOP_DROPOUT;
@@ -623,6 +627,7 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
     else if (strcmp(name, "conv2d") == 0) idx = FOP_CONV2D;
     else if (strcmp(name, "conv1d") == 0) idx = FOP_CONV1D;
     else if (strcmp(name, "embedding") == 0) idx = FOP_EMBEDDING;
+    else if (strcmp(name, "batch_norm") == 0) idx = FOP_BATCH_NORM;
     if (idx < 0) {
         Py_INCREF(fallback);
         return fallback;
@@ -630,6 +635,17 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
 
     uint64 tid = PyThreadState_GetID(PyThreadState_Get());
     const auto& m = metas[idx];
+    PyObject* wrapped = nullptr;
+    if (fallback) {
+        wrapped = PyObject_GetAttrString(fallback, "__wrapped__");
+        if (!wrapped) {
+            if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                PyErr_Clear();
+            } else {
+                return nullptr;
+            }
+        }
+    }
     PyObject* c_nn_mod = m.bind_c_nn ? compat_fast_detail::lookup_torch_c_nn_module() : nullptr;
     PyObject* out = compat_fast_detail::make_fast_func_object(
         m.fn,
@@ -647,8 +663,10 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
         m.doc,
         m.text_sig,
         c_nn_mod,
-        m.repr_kind);
+        m.repr_kind,
+        wrapped);
     Py_XDECREF(c_nn_mod);
+    Py_XDECREF(wrapped);
     return out;
 }
 

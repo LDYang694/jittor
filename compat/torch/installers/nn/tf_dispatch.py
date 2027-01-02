@@ -27,7 +27,7 @@ _C_BUILTIN_FUNCTIONALS = _C_NN_BUILTINS | _VAR_FUNC_BUILTINS
 _FAST_OR_SPECIAL_FUNCTIONALS = frozenset((
     "dropout", "relu", "silu", "gelu", "softmax", "log_softmax",
     "rms_norm", "layer_norm", "conv1d", "conv2d", "linear",
-    "embedding", "embedding_bag", "sigmoid", "tanh", "grad",
+    "embedding", "embedding_bag", "batch_norm", "sigmoid", "tanh", "grad",
 ))
 
 # Canonical PyTorch 2.11 signatures: name -> (required_pos_names, ((opt_name, default), ...))
@@ -306,9 +306,18 @@ def make_fast_functional_fallback(fname, pub_ref, orig_fn, tensor_type, param_ty
     plain_types = frozenset(plain)
     is_builtin = fname in _C_BUILTIN_FUNCTIONALS
     spec = None if is_builtin else _PY_FUNCTIONAL_SPECS.get(fname)
+    fx_orig_wrapped = (
+        getattr(orig_fn, "__wrapped__", None)
+        if getattr(getattr(orig_fn, "__code__", None), "co_filename", "").endswith("fx/proxy.py")
+        else None
+    )
 
     def _fast_tf_fallback(*args, **kwargs):
         if _active_threads or _has_non_plain(args, kwargs, plain_types):
+            if fx_orig_wrapped is not None:
+                from ...fx.proxy import _find_proxy
+                if _find_proxy((args, kwargs)) is not None:
+                    return orig_fn(*args, **kwargs)
             from ...wrapper_subclass import dispatch_torch_function
             if is_builtin:
                 handled, res = dispatch_torch_function(
@@ -326,6 +335,8 @@ def make_fast_functional_fallback(fname, pub_ref, orig_fn, tensor_type, param_ty
 
     _fast_tf_fallback.__name__ = fname
     _fast_tf_fallback.__doc__ = getattr(orig_fn, "__doc__", None)
+    if fx_orig_wrapped is not None:
+        _fast_tf_fallback.__wrapped__ = fx_orig_wrapped
     return _fast_tf_fallback
 
 
