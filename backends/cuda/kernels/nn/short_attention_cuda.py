@@ -2506,7 +2506,12 @@ def _fast_encoder_attention_supports(
     b, h, lq, d = (int(s) for s in query.shape)
     kb, kh, lk, kd = (int(s) for s in key.shape)
     vb, vh, lv, vd = (int(s) for s in value.shape)
-    if d not in (64, 128) or kd != d or vd != d or kb != b or vb != b or kh != h or vh != h or lv != lk:
+    if kd != d or vd != d or kb != b or vb != b or kh != h or vh != h or lv != lk:
+        return False
+    if qd == "float32":
+        if d not in (64, 128):
+            return False
+    elif d < 1 or d > 160:
         return False
     if b <= 0 or h <= 0 or lq <= 0 or lk <= 0 or lq > _SDPA_MAX_SEQ or lk > _SDPA_MAX_SEQ:
         return False
@@ -2525,7 +2530,7 @@ def _fast_encoder_attention_supports(
         if attn_mask is not None:
             return False
         if lq >= 64 and lk >= 64:
-            if not amp_active and min_arch < 90:
+            if not amp_active and (min_arch < 90 or d not in (64, 128)):
                 return True
             # Legacy D=64 domain (Hopper low-BH/RoPE, or active AMP where unified slot declines):
             if d == 64 and not scale_nonpos:

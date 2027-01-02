@@ -1342,7 +1342,7 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                                         if (direct is _FAST_BF16_MMA_REF[1]
                                                                 and _FAST_BF16_MMA_REF[2] is not None
                                                                 and q_dt == "bfloat16"
-                                                                and q_shape_t[3] in (64, 128)
+                                                                and 1 <= q_shape_t[3] <= 160
                                                                 and k_shape_t[1] == v_shape_t[1]
                                                                 and k_shape_t[2] == v_shape_t[2]
                                                                 and k_shape_t[3] == q_shape_t[3]
@@ -1363,6 +1363,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                                                         and (tot64 % 128) <= 64 and nt64 >= 4)))
                                                                 if not split64:
                                                                     e_fa_mod = _FAST_BF16_MMA_REF[2]
+                                                            else:
+                                                                e_fa_mod = _FAST_BF16_MMA_REF[2]
                                                         if (_dispatch_module.generation == gen
                                                                 and _env_state["epoch"] == env_epoch
                                                                 and _env_state["watching"]

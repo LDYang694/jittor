@@ -516,6 +516,7 @@ include backends/cuda/runtime/fast_ops/linalg_support.cuh
 include backends/cuda/runtime/fast_ops/nn_loss_softmax.cu
 include backends/cuda/runtime/fast_ops/reduce_scan.cu
 include backends/cuda/runtime/fast_ops/runtime_state.cu
+include backends/cuda/runtime/fast_ops/sdpa_padded_d.cu
 include backends/cuda/runtime/fast_ops/segmented_ops.cu
 include backends/cuda/runtime/fast_ops/sorting_cub.cu
 include backends/cuda/runtime/fast_ops/strided_copy.cuh

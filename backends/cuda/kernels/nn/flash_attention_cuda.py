@@ -1826,16 +1826,19 @@ def _bf16_mma_fa2_supports(
     b, h, lq, d = (int(s) for s in query.shape)
     kb, kh, lk, kd = (int(s) for s in key.shape)
     vb, vh, lv, vd = (int(s) for s in value.shape)
-    if d not in (64, 128, 256, 512) or kd != d or vd != d:
+    if kd != d or vd != d:
         return False
+    if d not in (64, 128, 256, 512):
+        if d < 1 or d > 160 or attn_mask is not None:
+            return False
     if kb != b or vb != b or kh <= 0 or vh != kh or lv != lk:
         return False
     if kh != h and not (enable_gqa and (h % kh) == 0):
         return False
     if b <= 0 or h <= 0 or lq < 128 or lk < 128 or lq > (1 << 20) or lk > (1 << 20):
         return False
-    q_blocks = (lq + (63 if d == 64 else 31)) // (64 if d == 64 else 32)
-    max_sk = 3 if d == 64 else 2
+    q_blocks = (lq + (31 if d in (128, 256, 512) else 63)) // (32 if d in (128, 256, 512) else 64)
+    max_sk = 3 if d == 64 else (2 if d in (128, 256, 512) else 1)
     if b * h * max_sk * q_blocks > 0x7fffffff or b * h * lq > 0x7fffffff:
         return False
     if _bf16_cuda_min_arch() < 80:
@@ -2035,6 +2038,11 @@ def _bf16_mma_fa2_cuda(
                 for root, st, off in items
             )
         )
+
+    if d not in (64, 128, 256, 512):
+        if window_size != 0:
+            return None
+        return _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
 
     if d == 128 and window_size == 0:
         q_blocks_128 = (lq + 31) // 32

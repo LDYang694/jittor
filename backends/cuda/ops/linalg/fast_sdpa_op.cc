@@ -102,13 +102,15 @@ void FastSdpaOp::infer_shape() {
         << "fast_sdpa expects 4D Q, K, V tensors";
     int64 B = q->shape[0], Hq = q->shape[1], Lq = q->shape[2], D = q->shape[3];
     int64 Hkv = k->shape[1], Lk = k->shape[2];
+    const int dt = fast_sdpa_dtype_id(q->dtype());
+    const bool d_ok = (dt == 0) ? (D == 64 || D == 128) : (D >= 1 && D <= 160);
     USER_CHECK(B > 0 && Hq > 0 && Hkv > 0 && (Hq % Hkv) == 0 && Lq > 0 && Lk > 0
-               && (D == 64 || D == 128)
+               && d_ok
                && Hq <= INT_MAX && Lq <= (1LL << 20) && Lk <= (1LL << 20)
                && B <= INT64_MAX / Hq)
         << "fast_sdpa invalid shape: Q=" << q->shape << " K=" << k->shape;
     int64 bh = B * Hq;
-    int64 q_tiles = (D == 64) ? ((Lq + 63) / 64) : ((Lq + 31) / 32);
+    int64 q_tiles = (dt == 0 && D == 128) ? ((Lq + 31) / 32) : ((Lq + 63) / 64);
     USER_CHECK(q_tiles > 0 && bh <= INT_MAX / q_tiles)
         << "fast_sdpa grid overflow: Q=" << q->shape;
     USER_CHECK(k->shape[0] == B && k->shape[3] == D

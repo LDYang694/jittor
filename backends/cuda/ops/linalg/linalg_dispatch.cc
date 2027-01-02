@@ -85,7 +85,7 @@ inline bool sdpa_grad_off(const Var* x) {
 }
 
 inline bool sdpa_validate_shapes(
-    const Var* q, const Var* k, const Var* v,
+    const Var* q, const Var* k, const Var* v, int dt_id,
     int64& B, int64& Hq, int64& Hkv, int64& Lq, int64& Lk, int64& D
 ) {
     if (q->shape.size() != 4 || k->shape.size() != 4 || v->shape.size() != 4) return false;
@@ -96,7 +96,8 @@ inline bool sdpa_validate_shapes(
     Hkv = k->shape[1];
     Lk = k->shape[2];
     if (B <= 0 || Hq <= 0 || Hkv <= 0 || Lq <= 0 || Lk <= 0) return false;
-    if ((Hq % Hkv) != 0 || (D != 64 && D != 128)) return false;
+    const bool d_ok = (dt_id == 0) ? (D == 64 || D == 128) : (D >= 1 && D <= 160);
+    if ((Hq % Hkv) != 0 || !d_ok) return false;
     if (k->shape[0] != B || k->shape[3] != D
             || v->shape[0] != B || v->shape[1] != Hkv
             || v->shape[2] != Lk || v->shape[3] != D) {
@@ -104,7 +105,7 @@ inline bool sdpa_validate_shapes(
     }
     if (Hq > INT_MAX || Lq > (1LL << 20) || Lk > (1LL << 20) || B > INT64_MAX / Hq) return false;
     const int64 bh = B * Hq;
-    const int64 q_tiles = (D == 64) ? ((Lq + 63) / 64) : ((Lq + 31) / 32);
+    const int64 q_tiles = (dt_id == 0 && D == 128) ? ((Lq + 31) / 32) : ((Lq + 63) / 64);
     if (q_tiles <= 0 || bh > INT_MAX / q_tiles) return false;
     return true;
 }
@@ -301,7 +302,7 @@ PyObject* cuda_dispatch_sdpa(PyObject* const* args, Py_ssize_t nargs) {
                     && dk->dtype() == dq->dtype() && dv->dtype() == dq->dtype()
                     && (runtime_flag_no_grad()
                         || (sdpa_grad_off(dq) && sdpa_grad_off(dk) && sdpa_grad_off(dv)))
-                    && sdpa_validate_shapes(dq, dk, dv, B, Hq, Hkv, Lq, Lk, D)
+                    && sdpa_validate_shapes(dq, dk, dv, dt_id, B, Hq, Hkv, Lq, Lk, D)
                     && sdpa_direct_input_ok(dq)
                     && sdpa_direct_input_ok(dk)
                     && sdpa_direct_input_ok(dv)
@@ -359,7 +360,7 @@ PyObject* cuda_dispatch_sdpa(PyObject* const* args, Py_ssize_t nargs) {
     if (!runtime_flag_no_grad() && !(sdpa_grad_off(qv) && sdpa_grad_off(kv) && sdpa_grad_off(vv)))
         return nullptr;
     int64 B = 0, Hq = 0, Hkv = 0, Lq = 0, Lk = 0, D = 0;
-    if (!sdpa_validate_shapes(qv, kv, vv, B, Hq, Hkv, Lq, Lk, D)) return nullptr;
+    if (!sdpa_validate_shapes(qv, kv, vv, dt_id, B, Hq, Hkv, Lq, Lk, D)) return nullptr;
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!cuda_fast_sdpa_fwd_supported(dt_id, D, var_cuda_device_index(qv))) return nullptr;
 #else
