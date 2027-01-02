@@ -2370,6 +2370,9 @@ def _nonzero(self, as_tuple=False, **kw):
         handled, result = dispatch_torch_dispatch("nonzero", (self,))
         if handled:
             return result
+    if _jittor_dtype_name(self.dtype) in ("complex64", "complex128"):
+        with _new_scope(self, None):
+            self = (self.real != 0) | (self.imag != 0)
     _context = get_install_context(_owner.jt)
     _native = _context.state["tensor_native_api"]
     _native_nonzero = _native['_native_nonzero']
@@ -2380,6 +2383,11 @@ def _nonzero(self, as_tuple=False, **kw):
         if as_tuple:
             return (flat.reshape(-1),)
         return flat[:, :0]
+    if any(int(s) == 0 for s in self.uncertain_shape):
+        with _new_scope(self, None):
+            if as_tuple:
+                return tuple(_owner.jt.zeros((0,), dtype="int64") for _ in range(self.ndim))
+            return _owner.jt.zeros((0, self.ndim), dtype="int64")
     idx = None
     if (_owner.jt.flags.keep_graph == 2 and self.placement_backend == 1
             and _jittor_dtype_name(self.dtype) == "bool"):
@@ -7201,12 +7209,102 @@ def _api_contiguous(self, memory_format=CONTIGUOUS_FORMAT):
         return _owner.jt.contiguous(self)
 
 
-def _api_argwhere(input):
+def _argwhere_type_label(obj):
+    if isinstance(obj, _owner.np.ndarray):
+        return "numpy.ndarray"
+    return type(obj).__name__
+
+
+def _argwhere_eager(input, *, _from_aten=False):
+    if not isinstance(input, _NativeVar):
+        raise TypeError(
+            "argwhere(): argument 'input' (position 1) must be Tensor, "
+            f"not {_argwhere_type_label(input)}"
+        )
+    if _from_aten:
+        from ..cuda.api import DisableTorchFunctionSubclass
+        with DisableTorchFunctionSubclass():
+            return _nonzero(input, as_tuple=False)
     return _nonzero(input, as_tuple=False)
 
 
-def _api_argwhere_alias(self):
-    return _nonzero(self, as_tuple=False)
+def argwhere(*args, **kwargs):
+    n_args = len(args)
+    if n_args == 0:
+        if "input" in kwargs:
+            if len(kwargs) > 1:
+                bad = next(k for k in kwargs if k != "input")
+                raise TypeError(f"argwhere() got an unexpected keyword argument {bad!r}")
+            input = kwargs["input"]
+        elif kwargs:
+            bad = next(iter(kwargs))
+            raise TypeError(f"argwhere() got an unexpected keyword argument {bad!r}")
+        else:
+            raise TypeError('argwhere() missing 1 required positional arguments: "input"')
+    elif n_args == 1:
+        if "input" in kwargs:
+            raise TypeError("argwhere() got multiple values for argument 'input'")
+        if kwargs:
+            bad = next(iter(kwargs))
+            raise TypeError(f"argwhere() got an unexpected keyword argument {bad!r}")
+        input = args[0]
+    else:
+        raise TypeError(f"argwhere() takes 1 positional argument but {n_args} were given")
+
+    from ..._tf_fast import _PLAIN_ARG_TYPES, get_plain_arg_types
+    plain = _PLAIN_ARG_TYPES or get_plain_arg_types()
+    need_tf = type(input) not in plain
+    if need_tf:
+        from ...wrapper_subclass import dispatch_torch_function
+        pub_fn = getattr(get_install_context(_owner.jt).target_namespace, "argwhere", argwhere)
+        handled, res = dispatch_torch_function(pub_fn, (input,), {})
+        if handled:
+            return res
+
+    if not isinstance(input, _NativeVar):
+        raise TypeError(
+            "argwhere(): argument 'input' (position 1) must be Tensor, "
+            f"not {_argwhere_type_label(input)}"
+        )
+    if _active_threads or need_tf:
+        from ...wrapper_subclass import dispatch_torch_dispatch
+        handled, res = dispatch_torch_dispatch("argwhere", (input,), {})
+        if handled:
+            return res
+    return _argwhere_eager(input)
+
+
+_api_argwhere = argwhere
+
+
+def _make_argwhere_method():
+    def argwhere(self, *args, **kwargs):
+        if kwargs:
+            raise TypeError("TensorBase.argwhere() takes no keyword arguments")
+        if args:
+            raise TypeError(f"TensorBase.argwhere() takes no arguments ({len(args)} given)")
+        from ..._tf_fast import _PLAIN_ARG_TYPES, get_plain_arg_types
+        plain = _PLAIN_ARG_TYPES or get_plain_arg_types()
+        need_tf = type(self) not in plain
+        if need_tf:
+            from ...wrapper_subclass import dispatch_torch_function
+            handled, res = dispatch_torch_function(
+                _owner.compatibility_owner(_owner.jt).Tensor.argwhere, (self,), {}
+            )
+            if handled:
+                return res
+        if _active_threads or need_tf:
+            from ...wrapper_subclass import dispatch_torch_dispatch
+            handled, res = dispatch_torch_dispatch("argwhere", (self,), {})
+            if handled:
+                return res
+        return _argwhere_eager(self)
+
+    argwhere.__qualname__ = "argwhere"
+    return argwhere
+
+
+_api_argwhere_alias = _make_argwhere_method()
 
 
 def _api_hash(self):

@@ -130,14 +130,21 @@ def nonzero(x):
     result = try_dispatch("tensor.nonzero", x)
     if result is not None:
         return result
-    if isinstance(x, Var) and 1 <= x.ndim <= 8:
-        upper_n = 1
-        for s in x.uncertain_shape:
-            upper_n *= abs(int(s))
-        if 0 <= upper_n <= 2147483647:
-            res = _BACKEND_NONZERO(x)
-            if res is not None:
-                return res
+    if isinstance(x, Var):
+        if str(x.dtype) in ("complex64", "complex128"):
+            x = (x.real != 0) | (x.imag != 0)
+        if x.ndim >= 1 and any(int(s) == 0 for s in x.uncertain_shape):
+            from .._core.var import device_scope_like
+            with device_scope_like(x, prefer_reference=True):
+                return jt.zeros((0, x.ndim), dtype="int64")
+        if 1 <= x.ndim <= 8:
+            upper_n = 1
+            for s in x.uncertain_shape:
+                upper_n *= abs(int(s))
+            if 0 < upper_n <= 2147483647:
+                res = _BACKEND_NONZERO(x)
+                if res is not None:
+                    return res
     coords = jt.where(x)
     cols = [xx.unsqueeze(1) for xx in coords]
     if len(cols) < 2:
