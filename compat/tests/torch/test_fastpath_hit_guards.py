@@ -628,6 +628,51 @@ class TestFastPathHitGuards(unittest.TestCase):
             HOOK_CANONICAL_TENSOR_DEFAULT,
         )
 
+    def test_public_conv2d_plain_fastpath_and_patched_tensor_torch_function(self):
+        import sys
+
+        x = torch.randn(1, 2, 4, 4, dtype=torch.float32)
+        w = torch.randn(3, 2, 3, 3, dtype=torch.float32)
+        b = torch.randn(3, dtype=torch.float32)
+        override_code = cuda_api._torch_function_override.__code__
+        hits = 0
+
+        def _profile(frame, event, arg):
+            nonlocal hits
+            if event == "call" and frame.f_code is override_code:
+                hits += 1
+
+        sys.setprofile(_profile)
+        try:
+            out_plain = F.conv2d(x, w, b)
+        finally:
+            sys.setprofile(None)
+        jt.sync_all(True)
+        # Fast path checks _torch_function_override(Tensor) once instead of once per operand.
+        self.assertEqual(hits, 1)
+
+        orig_raw_tf = torch.Tensor.__dict__["__torch_function__"]
+        calls = []
+
+        @classmethod
+        def custom_tensor_tf(cls, func, types, args=(), kwargs=None):
+            calls.append(func)
+            return orig_raw_tf.__get__(None, cls)(func, types, args, kwargs)
+
+        wp = nn.Parameter(w.detach().clone())
+        bp = nn.Parameter(b.detach().clone())
+        try:
+            torch.Tensor.__torch_function__ = custom_tensor_tf
+            out_patched = F.conv2d(x, wp, bp)
+            jt.sync_all(True)
+            self.assertEqual([getattr(fn, "__name__", None) for fn in calls], ["conv2d"])
+            np.testing.assert_allclose(
+                out_patched.detach().numpy(), out_plain.detach().numpy(), rtol=1e-5, atol=1e-5
+            )
+        finally:
+            torch.Tensor.__torch_function__ = orig_raw_tf
+            jt.core._invalidate_frontend_policies()
+
     def test_matmul_and_bmm_native_route_hits_without_python_fallback(self):
         if not _is_cuda_or_acl():
             self.skipTest("native fast_matmul_dispatch is restricted to CUDA/ACL backends")

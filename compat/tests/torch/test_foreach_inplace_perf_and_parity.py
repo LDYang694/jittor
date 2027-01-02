@@ -486,9 +486,90 @@ def test_custom_tensor_is_not_streamed():
         def __torch_function__(cls, func, types, args=(), kwargs=None):
             return NotImplemented
 
+    plain = _ready(torch.ones(2))
+    other = _ready(torch.ones(2))
+    assert foreach._can_stream(torch, [plain], ())
+    assert foreach._can_stream(torch, [plain], ([other],))
+
+    param = _ready(torch.nn.Parameter(torch.ones(2), requires_grad=False))
+    buf = _ready(torch.nn.Buffer(torch.ones(2)))
+    assert not foreach._can_stream(torch, [param], ())
+    assert not foreach._can_stream(torch, [buf], ())
+
     t = torch.Tensor._make_subclass(Custom, _ready(torch.ones(2)), False)
     assert not foreach._can_stream(torch, [t], ())
-    assert not foreach._can_stream(torch, [_ready(torch.ones(2))], ([t],))
+    assert not foreach._can_stream(torch, [plain], ([t],))
+
+    class Wrapper(torch.Tensor):
+        @staticmethod
+        def __new__(cls, inner):
+            return torch.Tensor._make_wrapper_subclass(
+                cls, inner.shape, dtype=inner.dtype, device=inner.device, requires_grad=False
+            )
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        @classmethod
+        def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+            return NotImplemented
+
+    w = Wrapper(_ready(torch.ones(2)))
+    assert not foreach._can_stream(torch, [w], ())
+    assert not foreach._can_stream(torch, [plain], ([w],))
+
+
+def test_torch_dispatch_mode_and_patched_tensor_hooks_bypass_streaming():
+    x = _ready(torch.tensor([1., 2.]))
+    y = _ready(torch.tensor([3., 4.]))
+    assert foreach._can_stream(torch, [x], ([y],))
+
+    seen = []
+
+    class RecordingMode(torch.utils._python_dispatch.TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            seen.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with RecordingMode():
+        assert not foreach._can_stream(torch, [x], ([y],))
+        torch._foreach_add_([x], [y])
+    assert seen
+    _ready(x)
+    assert foreach._can_stream(torch, [x], ([y],))
+    np.testing.assert_array_equal(_array(x), [4., 6.])
+
+    x2 = _ready(torch.tensor([1., 2.]))
+    y2 = _ready(torch.tensor([3., 4.]))
+    orig_raw_tf = torch.Tensor.__dict__["__torch_function__"]
+    tf_calls = []
+
+    @classmethod
+    def custom_tensor_tf(cls, func, types, args=(), kwargs=None):
+        tf_calls.append(func)
+        return orig_raw_tf.__get__(None, cls)(func, types, args, kwargs)
+
+    try:
+        torch.Tensor.__torch_function__ = custom_tensor_tf
+        assert not foreach._can_stream(torch, [x2], ([y2],))
+        torch._foreach_add_([x2], [y2])
+        assert torch._foreach_add_ in tf_calls
+    finally:
+        torch.Tensor.__torch_function__ = orig_raw_tf
+        jt.core._invalidate_frontend_policies()
+    _ready(x2)
+    assert foreach._can_stream(torch, [x2], ([y2],))
+    np.testing.assert_array_equal(_array(x2), [4., 6.])
+
+    x3 = _ready(torch.tensor([1., 2.]))
+    y3 = _ready(torch.tensor([3., 4.]))
+    try:
+        torch.Tensor.__torch_dispatch__ = classmethod(lambda cls, func, types, args=(), kwargs=None: NotImplemented)
+        assert not foreach._can_stream(torch, [x3], ([y3],))
+    finally:
+        delattr(torch.Tensor, "__torch_dispatch__")
+        jt.core._invalidate_frontend_policies()
+    assert foreach._can_stream(torch, [x3], ([y3],))
 
 
 def test_staged_operations_skip_stream_guard(monkeypatch):
