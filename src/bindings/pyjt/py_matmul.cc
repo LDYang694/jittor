@@ -5,15 +5,19 @@
 #include "bindings/pyjt/py_module_call.h"
 #include "bindings/pyjt/py_tensor_frontend.h"
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "core/graph.h"
 #include "core/var_holder.h"
+#include "ops/composite/tape_op.h"
 #include "ops/op_register.h"
 #include "ops/backend_dispatch.h"
 #include "runtime/device.h"
 #include "runtime/graph_capture.h"
 #include "type/nano_string.h"
+#include <atomic>
 
 namespace jittor {
 
+EXTERN_LIB std::atomic<int32> saved_tensors_hooks_active_count;
 DECLARE_FLAG(int, amp_reg);
 DECLARE_FLAG(int, keep_graph);
 DECLARE_RUNTIME_FLAG(bool, no_grad);
@@ -140,6 +144,299 @@ static auto make_mm_binary =
     op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
 static auto make_mm_unary =
     op_constructor<VarPtr, Var*, NanoString>("unary");
+static auto make_mm_tape =
+    op_constructor<VarPtr, Var*>("tape");
+
+namespace {
+
+struct CublasMatmulVarPin {
+    VarPtr ptr;
+    CublasMatmulVarPin() = default;
+    ~CublasMatmulVarPin() {
+        if (ptr.ptr) unregister_native_var_root(ptr.ptr);
+    }
+    CublasMatmulVarPin(const CublasMatmulVarPin&) = delete;
+    CublasMatmulVarPin& operator=(const CublasMatmulVarPin&) = delete;
+    void reset(Var* v) {
+        VarPtr next(v);
+        if (next.ptr) register_native_var_root(next.ptr);
+        Var* old = ptr.ptr;
+        if (old) unregister_native_var_root(old);
+        ptr = move(next);
+    }
+    Var* get() const { return ptr.ptr; }
+};
+
+inline bool cublas_var_needs_grad(const Var* v) {
+    return v && !v->is_stop_grad() && !v->flag(VarFlags::_requires_grad_disabled);
+}
+
+inline void save_cublas_var_version(Tapes* tapes, Var* v) {
+    if (!v) return;
+    auto tok = v->storage_version_token();
+    const uint64 ver = tok->value.load(std::memory_order_relaxed);
+    for (auto& existing : tapes->saved_storage_versions) {
+        if (existing.original_id == v->id) {
+            existing.token = move(tok);
+            existing.version = ver;
+            return;
+        }
+    }
+    tapes->saved_storage_versions.push_back({move(tok), ver, v->id});
+}
+
+inline Var* cast_cublas_if_needed(Var* v, NanoString dtype, VarPtr& hold) {
+    if (v->dtype() == dtype) return v;
+    hold = make_mm_unary(v, dtype);
+    return hold.ptr;
+}
+
+inline VarPtr make_cublas_gemm(Var* a, Var* b, bool trans_a, bool trans_b, bool is_batched) {
+    if (is_batched)
+        return make_cublas_batched_matmul(a, b, trans_a, trans_b, 1.0f);
+    return make_cublas_mm(a, b, trans_a, trans_b, false);
+}
+
+struct CublasMatmulAdjointState {
+    Var* view_raw = nullptr;
+    CublasMatmulVarPin live_operand;
+    CublasMatmulVarPin base;
+    NanoString prod_dtype;
+    TensorPlacement placement;
+    bool is_batched = false;
+    explicit CublasMatmulAdjointState(NanoString dt) : prod_dtype(dt) {}
+};
+
+struct CublasMatmulGradState {
+    Var* a_raw = nullptr;
+    Var* b_raw = nullptr;
+    CublasMatmulVarPin aa;
+    CublasMatmulVarPin bb;
+    NanoString prod_dtype;
+    TensorPlacement placement;
+    bool trans_a = false;
+    bool trans_b = false;
+    bool wants_da = false;
+    bool wants_db = false;
+    bool is_batched = false;
+    explicit CublasMatmulGradState(NanoString dt) : prod_dtype(dt) {}
+};
+
+VarPtr wrap_cublas_adjoint_b_t(Var* da, Var* g, Var* b, Var* bb,
+                               const TensorPlacement& placement, bool is_batched) {
+    // da = g @ b^T = g @ bb (where b = bb^T).
+    auto st = std::make_shared<CublasMatmulAdjointState>(da->dtype());
+    st->view_raw = b;
+    st->live_operand.reset(g);
+    st->base.reset(bb);
+    st->placement = placement;
+    st->is_batched = is_batched;
+
+    VarPtr taped_ptr = make_mm_tape(da);
+    VarHolder taped_h(taped_ptr.ptr);
+    GradCallback cb(
+        [st](int, Var** douts, int, VarPtr* dins) {
+            TensorPlacementScope place(st->placement);
+            MatmulPrecisionScope precision(
+                st->prod_dtype == ns_float16 || st->prod_dtype == ns_bfloat16);
+            VarPtr h_cast;
+            Var* h = cast_cublas_if_needed(douts[0], st->prod_dtype, h_cast);
+            if (cublas_var_needs_grad(st->live_operand.get())) {
+                // d(g) = h @ b = h @ bb^T
+                dins[0] = make_cublas_gemm(h, st->base.get(), false, true, st->is_batched);
+            }
+            if (cublas_var_needs_grad(st->view_raw)) {
+                // d(b) = h^T @ g
+                dins[1] = make_cublas_gemm(h, st->live_operand.get(), true, false, st->is_batched);
+            }
+        },
+        []() {});
+    auto* tapes = new Tapes(vector<Var*>{g, b}, &taped_h, move(cb));
+    if (!runtime_flag_no_grad()) {
+        save_cublas_var_version(tapes, g);
+        save_cublas_var_version(tapes, bb);
+        if (b != bb) save_cublas_var_version(tapes, b);
+    }
+    return taped_ptr;
+}
+
+VarPtr wrap_cublas_adjoint_a_t(Var* db, Var* a, Var* aa, Var* g,
+                               const TensorPlacement& placement, bool is_batched) {
+    // db = a^T @ g = aa @ g (where a = aa^T).
+    auto st = std::make_shared<CublasMatmulAdjointState>(db->dtype());
+    st->view_raw = a;
+    st->live_operand.reset(g);
+    st->base.reset(aa);
+    st->placement = placement;
+    st->is_batched = is_batched;
+
+    VarPtr taped_ptr = make_mm_tape(db);
+    VarHolder taped_h(taped_ptr.ptr);
+    GradCallback cb(
+        [st](int, Var** douts, int, VarPtr* dins) {
+            TensorPlacementScope place(st->placement);
+            MatmulPrecisionScope precision(
+                st->prod_dtype == ns_float16 || st->prod_dtype == ns_bfloat16);
+            VarPtr h_cast;
+            Var* h = cast_cublas_if_needed(douts[0], st->prod_dtype, h_cast);
+            if (cublas_var_needs_grad(st->view_raw)) {
+                // d(a) = g @ h^T
+                dins[0] = make_cublas_gemm(st->live_operand.get(), h, false, true, st->is_batched);
+            }
+            if (cublas_var_needs_grad(st->live_operand.get())) {
+                // d(g) = a @ h = aa^T @ h
+                dins[1] = make_cublas_gemm(st->base.get(), h, true, false, st->is_batched);
+            }
+        },
+        []() {});
+    auto* tapes = new Tapes(vector<Var*>{a, g}, &taped_h, move(cb));
+    if (!runtime_flag_no_grad()) {
+        save_cublas_var_version(tapes, aa);
+        if (a != aa) save_cublas_var_version(tapes, a);
+        save_cublas_var_version(tapes, g);
+    }
+    return taped_ptr;
+}
+
+PyObject* finish_cublas_matmul_with_transposes(
+    VarHolder* left, VarHolder* right, NanoString dt, int rank,
+    const TensorPlacement& placement, int device_id,
+    bool ng, bool is_batched) {
+    // Under active saved_tensors_hooks, keep the native cuBLAS op directly on
+    // the caller's operands (without a Tapes wrapper) so Op-level pack/unpack
+    // hooks observe and transform saved tensors during backward.
+    const bool peel_ok = ng
+        || saved_tensors_hooks_active_count.load(std::memory_order_relaxed) == 0;
+    const bool ta = peel_ok && left->is_last2_transpose_view();
+    const bool tb = peel_ok && right->is_last2_transpose_view();
+    if (!ta && !tb) {
+        return to_py_object<VarHolder*>(new VarHolder(
+            make_cublas_gemm(left->grad_input(), right->grad_input(), false, false, is_batched)));
+    }
+    if (ng) {
+        unique_ptr<VarHolder> a_base, b_base;
+        if (ta) a_base.reset(left->transpose_view_base());
+        if (tb) b_base.reset(right->transpose_view_base());
+        Var* lhs = (a_base ? a_base.get() : left)->grad_input();
+        Var* rhs = (b_base ? b_base.get() : right)->grad_input();
+        return to_py_object<VarHolder*>(new VarHolder(
+            make_cublas_gemm(lhs, rhs, ta, tb, is_batched)));
+    }
+    if (left->has_conj_in_view() || right->has_conj_in_view())
+        return nullptr;
+    Var* a_in = left->grad_input();
+    Var* b_in = right->grad_input();
+    if (!a_in || !b_in
+            || a_in->flag(VarFlags::_inference_tensor)
+            || b_in->flag(VarFlags::_inference_tensor))
+        return nullptr;
+    unique_ptr<VarHolder> a_base, b_base;
+    if (ta) a_base.reset(left->transpose_view_base());
+    if (tb) b_base.reset(right->transpose_view_base());
+    Var* lhs = a_base ? a_base->grad_input() : a_in;
+    Var* rhs = b_base ? b_base->grad_input() : b_in;
+    if (!lhs || !rhs
+            || a_in->dtype() != dt || b_in->dtype() != dt
+            || lhs->dtype() != dt || rhs->dtype() != dt
+            || lhs->placement != placement || rhs->placement != placement
+            || lhs->device_id != device_id || rhs->device_id != device_id
+            || static_cast<int>(a_in->shape.size()) != rank
+            || static_cast<int>(b_in->shape.size()) != rank
+            || static_cast<int>(lhs->shape.size()) != rank
+            || static_cast<int>(rhs->shape.size()) != rank)
+        return nullptr;
+    for (int i = 0; i + 2 < rank; ++i) {
+        if (a_in->shape[i] != b_in->shape[i]
+                || a_in->shape[i] != lhs->shape[i]
+                || b_in->shape[i] != rhs->shape[i])
+            return nullptr;
+    }
+    if (ta) {
+        if (a_in->shape[rank - 2] != lhs->shape[rank - 1]
+                || a_in->shape[rank - 1] != lhs->shape[rank - 2])
+            return nullptr;
+    } else if (a_in != lhs) {
+        return nullptr;
+    }
+    if (tb) {
+        if (b_in->shape[rank - 2] != rhs->shape[rank - 1]
+                || b_in->shape[rank - 1] != rhs->shape[rank - 2])
+            return nullptr;
+    } else if (b_in != rhs) {
+        return nullptr;
+    }
+    if (a_in->shape[rank - 1] != b_in->shape[rank - 2]) return nullptr;
+    // Preserve batched slice matmul grouping for large transposed 2D slices.
+    if (!is_batched && !ta && tb
+            && a_in->shape[0] >= 64 && a_in->shape[1] >= 128 && b_in->shape[1] >= 128
+            && !rhs->is_finished() && rhs->input() && rhs->input()->is_op(op_ids::getitem()))
+        return nullptr;
+
+    VarPtr prod = make_cublas_gemm(lhs, rhs, ta, tb, is_batched);
+    const bool wants_da = !a_in->is_stop_grad();
+    const bool wants_db = !b_in->is_stop_grad();
+    if ((!ta || !wants_da) && (!tb || !wants_db)) {
+        return to_py_object<VarHolder*>(new VarHolder(move(prod)));
+    }
+    auto st = std::make_shared<CublasMatmulGradState>(prod->dtype());
+    st->a_raw = a_in;
+    st->b_raw = b_in;
+    if (wants_db) st->aa.reset(lhs);
+    if (wants_da) st->bb.reset(rhs);
+    st->placement = placement;
+    st->trans_a = ta;
+    st->trans_b = tb;
+    st->wants_da = wants_da;
+    st->wants_db = wants_db;
+    st->is_batched = is_batched;
+
+    unique_ptr<VarHolder> taped(new VarHolder(make_mm_tape(prod.ptr)));
+    GradCallback cb(
+        [st](int, Var** douts, int, VarPtr* dins) {
+            TensorPlacementScope place(st->placement);
+            MatmulPrecisionScope precision(
+                st->prod_dtype == ns_float16 || st->prod_dtype == ns_bfloat16);
+            VarPtr g_cast;
+            Var* g = cast_cublas_if_needed(douts[0], st->prod_dtype, g_cast);
+            if (st->wants_da && cublas_var_needs_grad(st->a_raw)) {
+                if (st->trans_b) {
+                    VarPtr da = make_cublas_gemm(g, st->bb.get(), false, false, st->is_batched);
+                    if (!runtime_flag_no_grad() && cublas_var_needs_grad(st->b_raw)) {
+                        da = wrap_cublas_adjoint_b_t(
+                            da.ptr, g, st->b_raw, st->bb.get(), st->placement, st->is_batched);
+                    }
+                    dins[0] = move(da);
+                } else {
+                    dins[0] = make_cublas_gemm(g, st->bb.get(), false, true, st->is_batched);
+                }
+            }
+            if (st->wants_db && cublas_var_needs_grad(st->b_raw)) {
+                if (st->trans_a) {
+                    VarPtr db = make_cublas_gemm(st->aa.get(), g, false, false, st->is_batched);
+                    if (!runtime_flag_no_grad() && cublas_var_needs_grad(st->a_raw)) {
+                        db = wrap_cublas_adjoint_a_t(
+                            db.ptr, st->a_raw, st->aa.get(), g, st->placement, st->is_batched);
+                    }
+                    dins[1] = move(db);
+                } else {
+                    dins[1] = make_cublas_gemm(st->aa.get(), g, true, false, st->is_batched);
+                }
+            }
+        },
+        []() {});
+    auto* tapes = new Tapes(vector<Var*>{a_in, b_in}, taped.get(), move(cb));
+    if (wants_db) {
+        save_cublas_var_version(tapes, lhs);
+        if (ta) save_cublas_var_version(tapes, a_in);
+    }
+    if (wants_da) {
+        save_cublas_var_version(tapes, rhs);
+        if (tb) save_cublas_var_version(tapes, b_in);
+    }
+    return to_py_object<VarHolder*>(taped.release());
+}
+
+} // namespace
 
 thread_local int g_tf_disabled_depth = 0;
 
@@ -305,24 +602,11 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
             return nullptr;
         }
         const bool ng = runtime_flag_no_grad();
-        bool ta = false, tb = false;
-        unique_ptr<VarHolder> a_base, b_base;
-        if (left->is_last2_transpose_view()) {
-            if (!ng) return nullptr;
-            a_base.reset(left->transpose_view_base());
-            ta = true;
-        }
-        if (right->is_last2_transpose_view()) {
-            if (!ng) return nullptr;
-            b_base.reset(right->transpose_view_base());
-            tb = true;
-        }
         PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(tensor_type));
         TensorPlacementScope place(av->placement);
         MatmulPrecisionScope precision(dt == ns_float16 || dt == ns_bfloat16);
-        Var* lhs = (a_base ? a_base.get() : left)->grad_input();
-        Var* rhs = (b_base ? b_base.get() : right)->grad_input();
-        return to_py_object<VarHolder*>(new VarHolder(make_cublas_mm(lhs, rhs, ta, tb, false)));
+        return finish_cublas_matmul_with_transposes(
+            left, right, dt, 2, av->placement, av->device_id, ng, /*is_batched=*/false);
     }
 
     // rank >= 3: matching batch dimensions
@@ -364,22 +648,8 @@ PyObject* fast_matmul_dispatch(PyObject* a, PyObject* b, bool is_bmm,
         if (auto product = try_masked_attention_value(av, bv))
             return to_py_object<VarHolder*>(new VarHolder(move(product)));
     }
-    unique_ptr<VarHolder> a_base, b_base;
-    bool ta = false, tb = false;
-    if (left->is_last2_transpose_view()) {
-        if (!ng) return nullptr;
-        a_base.reset(left->transpose_view_base());
-        ta = true;
-    }
-    if (right->is_last2_transpose_view()) {
-        if (!ng) return nullptr;
-        b_base.reset(right->transpose_view_base());
-        tb = true;
-    }
-    Var* lhs = (a_base ? a_base.get() : left)->grad_input();
-    Var* rhs = (b_base ? b_base.get() : right)->grad_input();
-    return to_py_object<VarHolder*>(new VarHolder(
-        make_cublas_batched_matmul(lhs, rhs, ta, tb, 1.0f)));
+    return finish_cublas_matmul_with_transposes(
+        left, right, dt, rank, av->placement, av->device_id, ng, /*is_batched=*/true);
 }
 
 } // namespace compat_fast_detail
