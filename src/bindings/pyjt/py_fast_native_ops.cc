@@ -345,6 +345,7 @@ static int fast_func_traverse(PyObject* self_obj, visitproc visit, void* arg) {
     Py_VISIT(fn->doc);
     Py_VISIT(fn->text_signature);
     Py_VISIT(fn->self_obj);
+    Py_VISIT(fn->wrapped);
     Py_VISIT(fn->cached_signature);
     return 0;
 }
@@ -364,6 +365,7 @@ static int fast_func_clear(PyObject* self_obj) {
     Py_CLEAR(fn->doc);
     Py_CLEAR(fn->text_signature);
     Py_CLEAR(fn->self_obj);
+    Py_CLEAR(fn->wrapped);
     Py_CLEAR(fn->cached_signature);
     return 0;
 }
@@ -477,6 +479,16 @@ static PyObject* fast_func_get_self(PyObject* self_obj, void*) {
     return nullptr;
 }
 
+static PyObject* fast_func_get_wrapped(PyObject* self_obj, void*) {
+    auto* fn = reinterpret_cast<compat_fast_detail::PyjtFastFuncObject*>(self_obj);
+    if (fn->wrapped) {
+        Py_INCREF(fn->wrapped);
+        return fn->wrapped;
+    }
+    PyErr_SetString(PyExc_AttributeError, "'function' object has no attribute '__wrapped__'");
+    return nullptr;
+}
+
 static PyGetSetDef fast_func_getset[] = {
     {"__name__", fast_func_get_name, nullptr, nullptr, nullptr},
     {"__qualname__", fast_func_get_qualname, nullptr, nullptr, nullptr},
@@ -485,6 +497,7 @@ static PyGetSetDef fast_func_getset[] = {
     {"__text_signature__", fast_func_get_text_sig, nullptr, nullptr, nullptr},
     {"__signature__", fast_func_get_signature, nullptr, nullptr, nullptr},
     {"__self__", fast_func_get_self, nullptr, nullptr, nullptr},
+    {"__wrapped__", fast_func_get_wrapped, nullptr, nullptr, nullptr},
     {nullptr, nullptr, nullptr, nullptr, nullptr},
 };
 
@@ -563,7 +576,8 @@ PyObject* make_fast_func_object(
     const char* doc,
     const char* text_signature,
     PyObject* self_obj,
-    int repr_kind) {
+    int repr_kind,
+    PyObject* wrapped) {
     if (!ensure_fast_func_types()) return nullptr;
     PyTypeObject* tp = &fast_func_types[repr_kind == 0 ? 0 : 1];
     auto* obj = PyObject_GC_New(PyjtFastFuncObject, tp);
@@ -582,6 +596,7 @@ PyObject* make_fast_func_object(
     obj->doc = nullptr;
     obj->text_signature = nullptr;
     obj->self_obj = nullptr;
+    obj->wrapped = nullptr;
     obj->cached_signature = nullptr;
     obj->weakreflist = nullptr;
     obj->tid = tid;
@@ -596,6 +611,7 @@ PyObject* make_fast_func_object(
     obj->extra2 = extra2; Py_XINCREF(extra2);
     obj->extra3 = extra3; Py_XINCREF(extra3);
     obj->self_obj = self_obj; Py_XINCREF(self_obj);
+    obj->wrapped = wrapped; Py_XINCREF(wrapped);
     obj->name = PyUnicode_FromString(name);
     obj->qualname = PyUnicode_FromString(qualname);
     obj->module_name = PyUnicode_FromString(module_name);

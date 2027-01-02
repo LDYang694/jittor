@@ -452,6 +452,7 @@ struct PyjtFastFuncObject {
     PyObject* doc;
     PyObject* text_signature;
     PyObject* self_obj;
+    PyObject* wrapped;
     PyObject* cached_signature;
     PyObject* weakreflist;
     uint64 tid;
@@ -474,7 +475,8 @@ PyObject* make_fast_func_object(
     const char* doc,
     const char* text_signature,
     PyObject* self_obj,
-    int repr_kind);
+    int repr_kind,
+    PyObject* wrapped = nullptr);
 
 PyObject* lookup_torch_c_nn_module();
 

@@ -335,6 +335,8 @@ def make_fast_functional_fallback(fname, pub_ref, orig_fn, tensor_type, param_ty
 
     _fast_tf_fallback.__name__ = fname
     _fast_tf_fallback.__doc__ = getattr(orig_fn, "__doc__", None)
+    if fx_orig_wrapped is not None:
+        _fast_tf_fallback.__wrapped__ = fx_orig_wrapped
     return _fast_tf_fallback
 
 

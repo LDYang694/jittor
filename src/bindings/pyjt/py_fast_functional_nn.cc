@@ -174,7 +174,8 @@ PyObject* fast_functional_nn_call(PyObject* self_obj, PyObject* const* args,
     PyObject* extra = fn->extra;
     (void)extra;
 
-    if (n >= 1 && is_plain_compat_var(args[0], ttype, ptype)
+    if (n >= 1 && !torch_dispatch_mode_active
+            && is_plain_compat_var(args[0], ttype, ptype)
             && !has_blocking_torch_wrapper_state(args[0])) {
         {
             if (Kind == FOP_RMS_NORM) {
@@ -623,7 +624,7 @@ PyObject* fast_functional_nn_call(PyObject* self_obj, PyObject* const* args,
                         }
                     }
                 }
-            } else if (Kind == FOP_EMBEDDING && !torch_dispatch_mode_active) {
+            } else if (Kind == FOP_EMBEDDING) {
                 // The Python adapter translates active modes to ATen weight-first order.
                 // F.embedding(input, weight, padding_idx=None, max_norm=None,
                 //             norm_type=2.0, scale_grad_by_freq=False, sparse=False)

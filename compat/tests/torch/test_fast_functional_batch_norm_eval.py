@@ -1,4 +1,5 @@
 """Regression tests for the C++ F.batch_norm eval fast path."""
+import inspect
 import unittest
 
 import jittor as jt
@@ -6,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from jittor._runtime.dispatch import override_kernel
 from jittor.nn.functional import normalization as jt_norm
@@ -117,7 +119,27 @@ class TestFastFunctionalBatchNormEval(unittest.TestCase):
                 y_exp.cpu().numpy(), _np_ref(x, rm, rv, w, b, eps=1e-5), rtol=1e-5, atol=1e-5
             )
 
-    def test_respects_overrides_training_autograd_and_fx_tracing(self):
+    def test_wrapped_attribute_and_fx_target_contract(self):
+        self.assertTrue(hasattr(F.batch_norm, "__wrapped__"))
+        self.assertIs(F.batch_norm.__wrapped__, jt_norm.batch_norm)
+        self.assertIs(inspect.unwrap(F.batch_norm), jt_norm.batch_norm)
+        self.assertFalse(hasattr(F.relu, "__wrapped__"))
+        self.assertIs(inspect.unwrap(F.relu), F.relu)
+
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("rm", torch.zeros(4))
+                self.register_buffer("rv", torch.ones(4))
+
+            def forward(self, inp):
+                return F.batch_norm(inp, self.rm, self.rv, training=False)
+
+        gm = torch.fx.symbolic_trace(Mod())
+        ops = [node.target for node in gm.graph.nodes if node.op == "call_function"]
+        self.assertIn(F.batch_norm.__wrapped__, ops)
+
+    def test_respects_overrides_training_autograd_and_dispatch_mode(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA required")
         x = torch.randn(2, 4, 4, 4, device="cuda")
@@ -173,18 +195,26 @@ class TestFastFunctionalBatchNormEval(unittest.TestCase):
         jt.sync_all(True)
         self.assertFalse(np.allclose(rm.detach().cpu().numpy(), rm_before))
 
-        # 5) FX symbolic tracing must trace F.batch_norm cleanly
-        class Mod(torch.nn.Module):
+        # 5) TorchDispatchMode must observe ops even after CUDA eval cache is warm
+        class RecordDispatch(TorchDispatchMode):
             def __init__(self):
-                super().__init__()
-                self.register_buffer("rm", torch.zeros(4))
-                self.register_buffer("rv", torch.ones(4))
+                self.seen = []
 
-            def forward(self, inp):
-                return F.batch_norm(inp, self.rm, self.rv, training=False)
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.seen.append(str(func))
+                return func(*args, **(kwargs or {}))
 
-        gm = torch.fx.symbolic_trace(Mod())
-        self.assertIn("batch_norm", str(gm.graph))
+        with torch.inference_mode():
+            _ = F.batch_norm(x, rm, rv, w, b, training=False)
+            _ = F.batch_norm(x, rm, rv, w, b, training=False)
+            mode = RecordDispatch()
+            with mode:
+                y_dm = F.batch_norm(x, rm, rv, w, b, training=False)
+            jt.sync_all(True)
+            self.assertGreater(len(mode.seen), 0)
+            np.testing.assert_allclose(
+                y_dm.cpu().numpy(), _np_ref(x, rm, rv, w, b), rtol=1e-5, atol=1e-5
+            )
 
         # 6) _jt_conv_affine / _jt_depthwise_affine offer on x must fall back to Python
         with torch.inference_mode():

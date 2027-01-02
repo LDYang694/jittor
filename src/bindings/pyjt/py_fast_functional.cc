@@ -635,6 +635,17 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
 
     uint64 tid = PyThreadState_GetID(PyThreadState_Get());
     const auto& m = metas[idx];
+    PyObject* wrapped = nullptr;
+    if (fallback) {
+        wrapped = PyObject_GetAttrString(fallback, "__wrapped__");
+        if (!wrapped) {
+            if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+                PyErr_Clear();
+            } else {
+                return nullptr;
+            }
+        }
+    }
     PyObject* c_nn_mod = m.bind_c_nn ? compat_fast_detail::lookup_torch_c_nn_module() : nullptr;
     PyObject* out = compat_fast_detail::make_fast_func_object(
         m.fn,
@@ -652,8 +663,10 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
         m.doc,
         m.text_sig,
         c_nn_mod,
-        m.repr_kind);
+        m.repr_kind,
+        wrapped);
     Py_XDECREF(c_nn_mod);
+    Py_XDECREF(wrapped);
     return out;
 }
 
