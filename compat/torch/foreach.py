@@ -132,7 +132,7 @@ def _staged_results(torch_mod, name, items, columns, alpha):
         return [a + b * alpha for a, b in zip(items, columns[0])]
     if name == "addcdiv":
         tensor = torch_mod.Tensor
-        lazy = jt.flags.no_grad and _plain_tensor_fastpath_ok(tensor)
+        lazy = jt.flags.no_grad and not jt.flags.amp_reg and _plain_tensor_fastpath_ok(tensor)
         return [
             a + v * (jt.divide(b, c) if (lazy and type(b) is type(c) is tensor
                      and b.placement_backend == c.placement_backend == 1 and b.device_id == c.device_id

@@ -196,6 +196,35 @@ class TestForeachInplace:
                 assert torch.cuda.max_memory_allocated() - before <= one_result
                 assert torch.cuda.memory_allocated() <= before
 
+    @onlyCUDA
+    def test_addcdiv_and_reciprocal_preserve_dtype_under_autocast(self, device):
+        # FP32 values > 65504 must not downcast/overflow to inf under FP16 autocast.
+        a = _ready(torch.tensor([1.0, 2.0], device=device, dtype=torch.float32))
+        b = _ready(torch.tensor([1e5, 2e5], device=device, dtype=torch.float32))
+        c = _ready(torch.tensor([1.0, 1.0], device=device, dtype=torch.float32))
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            torch._foreach_addcdiv_([a], [b], [c], value=1.0)
+        assert a.dtype == torch.float32
+        np.testing.assert_allclose(_array(a), [100001.0, 200002.0], rtol=0, atol=0)
+
+        # FP16 inputs must not upcast to FP32 and trigger destination cast errors under amp_prefer32.
+        a16 = _ready(torch.tensor([1.0, 2.0], device=device, dtype=torch.float16))
+        b16 = _ready(torch.tensor([4.0, 6.0], device=device, dtype=torch.float16))
+        c16 = _ready(torch.tensor([2.0, 3.0], device=device, dtype=torch.float16))
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float32):
+            torch._foreach_addcdiv_([a16], [b16], [c16], value=0.5)
+        assert a16.dtype == torch.float16
+        np.testing.assert_allclose(_array(a16), [2.0, 3.0], rtol=1e-3, atol=1e-3)
+
+        # Reciprocal CUDA FP32 fast path must also preserve FP32 precision under FP16 autocast.
+        r0 = _ready(torch.tensor([1e5, 2e5], device=device, dtype=torch.float32))
+        r1 = _ready(torch.tensor([1.0, 2.0], device=device, dtype=torch.float32))
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            torch._foreach_add_([r0, r1], [r1, r0])
+        assert r0.dtype == torch.float32 and r1.dtype == torch.float32
+        np.testing.assert_allclose(_array(r0), [100001.0, 200002.0], rtol=0, atol=0)
+        np.testing.assert_allclose(_array(r1), [100001.0, 200002.0], rtol=0, atol=0)
+
     def test_duplicate_and_later_reads(self, device):
         def pair():
             return [_ready(torch.tensor(v, device=device)) for v in ([1., 2.], [3., 4.])]
